@@ -1236,6 +1236,15 @@ html, body {
   background: color-mix(in srgb, var(--primary) 16%, transparent);
   color: var(--primary);
 }
+.license-warn-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning) 32%, transparent);
+  color: #ffd666;
+}
 
 /* Software Update Notification Dot & Modal */
 .update-ping-dot {

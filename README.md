@@ -59,7 +59,7 @@
 
 1. 在 [Releases](https://github.com/tanzhijir-04/cine-mlx/releases) 下载最新版 `Cine-Upscale-v0.3.0-macos-arm64.dmg`。
 2. 打开镜像，把 `Cine-Upscale.app` 拖进「应用程序」。安装包里已内置 `libmlx.dylib`、`mlx.metallib`、Metal 着色器以及两套 **GMNet (BF16)** 权重，不需要 Python 或 Homebrew，装完就能离线把 709 转成 Apple Log。
-3. 首次打开若 macOS 提示未公证应用，右键点「打开」或运行：
+3. 首次打开若 macOS 提示“已损坏，无法打开”（因个人开源免费项目暂未购置 Apple 年费公证证书）：直接双击 DMG 里的 **`首次打开若提示已损坏请点我.command`**，或在终端运行：
    ```bash
    xattr -cr /Applications/Cine-Upscale.app
    ```
@@ -94,6 +94,16 @@ open Cine-Upscale.app
 ./target/release/cine-upscale enhance input.mp4 -o out_hdr10.mov \
   --scale 1080p --fps-mult 2 --color-space hdr10-pq --codec hevc-10bit --quality 72
 ```
+
+---
+
+## 开源协议
+
+本项目采用 **[非商业开源许可协议 (LICENSE)](LICENSE)**：
+
+- 允许个人免费下载使用、学习研究与非商业修改；你用本软件导出的视频素材与成片归你本人所有。
+- **未经作者（[@tanzhijir-04](https://github.com/tanzhijir-04)）书面授权，严禁对本项目源代码、安装包或衍生版本进行二次商用、付费转卖、整合包售卖或商业软件套壳。**
+- 第三方模型权重（GMNet、Real-ESRGAN）及依赖库遵循其各自原始许可协议。
 
 ---
 

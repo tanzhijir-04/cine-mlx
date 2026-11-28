@@ -67,6 +67,27 @@ STAGING="$DIST/dmg_stage"
 mkdir -p "$STAGING"
 cp -R "$APP" "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
+cat > "$STAGING/首次打开若提示已损坏请点我.command" << 'FIXEOF'
+#!/usr/bin/env bash
+set -e
+APP_PATH="/Applications/Cine-Upscale.app"
+echo "=========================================="
+echo "  Cine-Upscale 首次运行隔离标记修复工具"
+echo "=========================================="
+if [ ! -d "$APP_PATH" ]; then
+  echo ""
+  echo "请先把 Cine-Upscale.app 拖进「应用程序 (Applications)」文件夹，然后再双击本脚本。"
+  echo ""
+  read -r -p "按回车键退出..." _
+  exit 1
+fi
+echo "正在移除 macOS 下载隔离标记 (com.apple.quarantine)..."
+xattr -cr "$APP_PATH"
+echo "修复完成！正在打开 Cine-Upscale..."
+open -a "$APP_PATH"
+sleep 1
+FIXEOF
+chmod +x "$STAGING/首次打开若提示已损坏请点我.command"
 DMG_PATH="$DIST/Cine-Upscale-v${VERSION}-macos-arm64.dmg"
 hdiutil create -volname "Cine-Upscale ${VERSION}" -srcfolder "$STAGING" -ov -format UDZO "$DMG_PATH"
 rm -rf "$STAGING"

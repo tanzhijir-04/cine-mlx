@@ -1,0 +1,68 @@
+Cine-MLX (Cine-Upscale) Non-Commercial Source-Available License
+Copyright (c) 2026 tanzhijir-04 (https://github.com/tanzhijir-04/cine-mlx)
+
+================================================================================
+中文核心声明（与下方英文条款具有同等效力）
+================================================================================
+
+1. 允许个人免费使用与学习
+   你可以免费下载、运行、研究和修改本软件及源代码，用于个人学习、技术研究
+   或日常视频剪辑处理。使用本软件导出的视频成片归你本人所有。
+
+2. 严禁对代码及安装包进行二次商用
+   未经作者（@tanzhijir-04）明确书面授权，严格禁止将本项目源代码、编译产物、
+   安装包或其修改/衍生版本用于任何形式的商业用途，包括但不限于：
+   - 付费转卖、打包售卖、网盘付费引流售卖安装包或整合包；
+   - 去除或篡改原作者署名与开源仓库信息后重新分发；
+   - 集成至闭源或商业收费软件、SaaS 服务、付费插件中进行商业牟利。
+
+3. 保留署名与相同非商业约束
+   任何非商业性质的二次分发或衍生修改，必须完整保留本许可协议、原作者署名
+   （@tanzhijir-04）及原始仓库链接（https://github.com/tanzhijir-04/cine-mlx），
+   且不得对后续用户施加与本协议冲突的收费限制。
+
+4. 第三方开源模型与组件声明
+   本项目集成或支持下载的第三方开源模型权重与依赖库（包括但不限于 GMNet、
+   Real-ESRGAN、Apple MLX、Tauri 等）均归其各自原作者所有，并受其原始开源
+   许可协议约束。
+
+5. 免责声明
+   本软件按“现状”（AS IS）提供，不附带任何明示或暗示的担保。作者不对使用
+   本软件导致的任何直接或间接数据损失或附带损害承担责任。
+
+================================================================================
+English License Terms (Non-Commercial Source-Available)
+================================================================================
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to use, copy,
+modify, and distribute the Software solely for NON-COMMERCIAL purposes (such as
+personal use, academic research, education, and personal media editing), subject
+to the following conditions:
+
+1. No Commercial Exploitation of Code or Distribution
+   You may NOT use, copy, modify, merge, publish, distribute, sublicense, sell,
+   repackage, or bundle the Software, its source code, compiled binaries, or any
+   derivative works for any commercial purpose or monetary gain without prior
+   express written permission from the copyright holder (@tanzhijir-04).
+   (Media files/videos processed and exported by end users using the Software
+   belong solely to the respective users.)
+
+2. Attribution & Notice Preservation
+   The above copyright notice, author attribution (@tanzhijir-04), repository URL
+   (https://github.com/tanzhijir-04/cine-mlx), and this permission notice shall
+   be included in all copies or substantial portions of the Software.
+
+3. Third-Party Components & Model Weights
+   Third-party libraries and pretrained model weights (including GMNet,
+   Real-ESRGAN, Apple MLX, and Tauri) remain subject to their respective
+   upstream licenses.
+
+4. Disclaimer of Warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+   SOFTWARE.
