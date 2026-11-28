@@ -11,7 +11,7 @@
 <br />
 
 <a href="https://github.com/tanzhijir-04/cine-mlx/releases/latest">
-  <img src="docs/assets/download-macos.svg" width="292" height="64" alt="下载 macOS 安装包 (Apple Silicon)" />
+  <img src="docs/assets/download-macos-btn.svg" width="292" height="64" alt="下载 macOS 安装包 (Apple Silicon)" />
 </a>
 
 <br />
