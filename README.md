@@ -30,7 +30,7 @@
 
 <br />
 
-![Cine-Upscale 界面实拍截图](docs/assets/cine-mlx-showcase.jpg)
+![Cine-Upscale 界面实拍截图](docs/assets/cine-mlx-app.jpg)
 
 ---
 
