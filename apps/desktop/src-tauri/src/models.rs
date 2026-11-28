@@ -70,6 +70,14 @@ impl DownloadManager {
         }
     }
 
+    pub fn cancel_all(&self) {
+        if let Ok(map) = self.active_cancels.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
     pub fn active_count(&self) -> usize {
         self.active_cancels.lock().map(|m| m.len()).unwrap_or(0)
     }

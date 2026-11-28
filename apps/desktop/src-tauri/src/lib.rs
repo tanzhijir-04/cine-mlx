@@ -7,11 +7,12 @@ use monitor::{ResourceMonitor, ResourceSnapshot};
 use native_bridge::{
     ExportRequest, MediaMetadata, PreviewRequest, PreviewResponse, clear_cache,
     execute_native_export, execute_native_preview, probe_media_file, request_cancel, set_paused,
+    shutdown_and_release_all,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 struct AppState {
     downloads: Arc<DownloadManager>,
@@ -145,9 +146,20 @@ pub fn run() {
         monitor: Arc::new(ResourceMonitor::new()),
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { .. } = event {
+                let app_handle = window.app_handle();
+                if let Some(st) = app_handle.try_state::<AppState>() {
+                    st.downloads.cancel_all();
+                }
+                shutdown_and_release_all();
+                // Immediately quit process on macOS when main window closes so 100% of CPU/RAM/GPU is freed
+                app_handle.exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_system_resources,
             clear_mlx_cache,
@@ -163,6 +175,15 @@ pub fn run() {
             cancel_export,
             reveal_in_finder,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Cine-Upscale desktop app");
+        .build(tauri::generate_context!())
+        .expect("error while building Cine-Upscale desktop app");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            if let Some(st) = app_handle.try_state::<AppState>() {
+                st.downloads.cancel_all();
+            }
+            shutdown_and_release_all();
+        }
+    });
 }

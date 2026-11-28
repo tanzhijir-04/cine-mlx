@@ -588,6 +588,30 @@ extern "C" void cine_native_clear_cache(void) {
     mx::reset_peak_memory();
 }
 
+extern "C" void cine_native_shutdown(void) {
+    // Signal any running decode/export worker to stop immediately
+    g_cancel_requested.store(true);
+    g_pause_requested.store(false);
+
+    // Wait briefly for active export to unwind so we can safely drop Metal/MLX state
+    for (int i = 0; i < 40 && g_is_exporting.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    if (g_engine_mtx.try_lock()) {
+        std::lock_guard<std::mutex> lk(g_engine_mtx, std::adopt_lock);
+        @autoreleasepool {
+            g_preview_cache = PreviewCache{};
+            g_vsr = UnifiedMlxVSR{};
+            g_metal = MetalRuntime{};
+            mx::clear_cache();
+            mx::reset_peak_memory();
+        }
+    } else {
+        mx::clear_cache();
+    }
+}
+
 // ============================================================================
 // REAL MLX VSR + 2-PASS SPATIAL SDR-TO-HDR LIVE PREVIEW RENDERER
 // ============================================================================

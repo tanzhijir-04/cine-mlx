@@ -90,6 +90,7 @@ unsafe extern "C" {
     fn cine_native_request_cancel();
     fn cine_native_set_paused(paused: i32);
     fn cine_native_clear_cache();
+    fn cine_native_shutdown();
     fn cine_native_enhance(
         params: *const CineEnhanceParams,
         cb: Option<CineProgressCb>,
@@ -149,6 +150,12 @@ pub fn set_paused(paused: bool) {
 
 pub fn clear_cache() {
     unsafe { cine_native_clear_cache() };
+}
+
+pub fn shutdown_and_release_all() {
+    unsafe { cine_native_shutdown() };
+    let preview_dir = std::env::temp_dir().join("cine_upscale_preview");
+    let _ = std::fs::remove_dir_all(preview_dir);
 }
 
 pub fn locate_shader_path() -> Result<PathBuf> {

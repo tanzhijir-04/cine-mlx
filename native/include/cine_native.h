@@ -105,6 +105,7 @@ int32_t cine_native_get_live_stats(CineLiveStats* out_stats);
 void cine_native_request_cancel(void);
 void cine_native_set_paused(int32_t paused);
 void cine_native_clear_cache(void);
+void cine_native_shutdown(void);
 
 int32_t cine_native_enhance(
     const CineEnhanceParams* params,
