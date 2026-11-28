@@ -60,8 +60,8 @@ const config = {
   modelId: 'realesrgan-general-x4v3',
   fpsPreset: '60',      // '30' | '50' | '60' | '90' | '120' | 'custom'
   customFps: 48,
-  color: 'apple-log',   // apple-log | davinci-wg | acescct | rec709
-  highlight: 75,
+  color: 'hdr10-pq',    // hdr10-pq | hdr-hlg | apple-log | davinci-wg
+  highlight: 80,
   grain: 8,
   format: 'hevc',       // hevc | prores-lt | prores
   quality: 68,
@@ -77,7 +77,7 @@ const session = {
   sourceFps: 24,
   durationSec: 12.0,
   timeSec: 0.0,
-  playing: true,
+  playing: false,       // Start paused on real AI-rendered frame so user sees true VSR + HDR immediately!
   viewMode: 'lut',
   zoom200: false,
   scopeOpen: false,
@@ -86,6 +86,11 @@ const session = {
   progressPct: 0,
   lastExportPath: null,
   modelFilter: 'all',
+  // Real MLX + Metal GPU rendered preview images
+  aiBeforeImg: null,
+  aiAfterImg: null,
+  aiRendering: false,
+  aiPreviewMeta: null,
 };
 
 let modelsCatalog = [];
@@ -323,8 +328,16 @@ function enterWorkspace(meta, mediaEl = null) {
   session.sourceH = meta.height || 480;
   session.sourceFps = meta.fps || 24;
   session.durationSec = Math.max(0.5, meta.duration || 12.0);
-  session.timeSec = 0;
+  session.timeSec = Math.min(1.0, session.durationSec * 0.15);
+  session.playing = false;
   session.customMedia = mediaEl;
+  session.aiBeforeImg = null;
+  session.aiAfterImg = null;
+  if (mediaEl && mediaEl.pause) {
+    mediaEl.pause();
+    try { mediaEl.currentTime = session.timeSec; } catch {}
+  }
+  syncPlayIcon();
 
   fileNameLabel.textContent = session.fileName;
   emptyView.classList.add('hidden');
@@ -340,6 +353,7 @@ function enterWorkspace(meta, mediaEl = null) {
     snapPipToCorner(pipCorner, true);
     syncUI();
     updateTimeUI();
+    scheduleRealAiPreview(30);
   });
 }
 
@@ -354,13 +368,11 @@ async function openVideoByPath(filePath) {
     vid.playsInline = true;
     vid.crossOrigin = 'anonymous';
     vid.onloadeddata = () => {
-      vid.play().catch(() => {});
       enterWorkspace(meta, vid);
     };
     vid.onerror = () => {
-      // Even if WebView cannot decode exotic codec (e.g., ProRes), still load workspace so native VideoToolbox can process it!
       enterWorkspace(meta, null);
-      showToast('已载入视频元数据（预览区使用模拟画面，导出将使用原生硬件解码）', false);
+      showToast('已载入视频（使用原生硬件解码渲染 AI 实时对比帧）', false);
     };
   } catch (err) {
     showError(String(err), '选择其他视频', pickVideoFile);
@@ -601,6 +613,7 @@ function renderModelDropdown() {
       renderModelDropdown();
       setModelMenuOpen(false);
       syncUI();
+      scheduleRealAiPreview(40);
     });
   });
   const mgrBtn = document.getElementById('ddOpenManager');
@@ -684,6 +697,7 @@ function renderModelManagerSheet() {
       renderModelDropdown();
       renderModelManagerSheet();
       syncUI();
+      scheduleRealAiPreview(40);
       showToast(`已切换为 ${modelsCatalog.find(x => x.id === config.modelId)?.name}`, false);
     });
   });
@@ -1057,6 +1071,76 @@ function drawScene(c, w, h, t, hi) {
   c.restore();
 }
 
+// ============================================================================
+// REAL MLX NEURAL VSR + 2-PASS METAL SDR-TO-HDR LIVE PREVIEW ENGINE
+// ============================================================================
+const aiPreviewDot = document.getElementById('aiPreviewDot');
+const aiPreviewText = document.getElementById('aiPreviewText');
+let aiPreviewTimer = null;
+let aiReqCounter = 0;
+
+function loadImageUrl(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = url;
+  });
+}
+
+function scheduleRealAiPreview(delayMs = 140) {
+  if (!IS_TAURI || !session.loaded || !session.filePath || session.exporting) return;
+  clearTimeout(aiPreviewTimer);
+  aiPreviewTimer = setTimeout(runRealAiPreview, delayMs);
+}
+
+async function runRealAiPreview() {
+  if (!IS_TAURI || !session.loaded || !session.filePath || session.exporting) return;
+  const reqId = ++aiReqCounter;
+  session.aiRendering = true;
+  if (aiPreviewDot) aiPreviewDot.style.background = 'var(--primary)';
+  if (aiPreviewText) aiPreviewText.textContent = 'AI GPU 正在渲染真实超分 + HDR…';
+
+  const curModel = modelsCatalog.find(m => m.id === config.modelId);
+  try {
+    const res = await invokeCmd('render_preview_frame', {
+      req: {
+        input_path: session.filePath,
+        time_sec: session.timeSec,
+        model_id: config.modelId,
+        weights_path: curModel?.local_path || null,
+        color_space: config.color,
+        view_mode: session.viewMode,
+        highlight: config.highlight,
+        grain: config.grain,
+      },
+    });
+    if (reqId !== aiReqCounter) return; // superseded by newer slider/scrub
+
+    const bust = `?v=${res.seq}`;
+    const [bImg, aImg] = await Promise.all([
+      loadImageUrl(tauriCore.convertFileSrc(res.before_path) + bust),
+      loadImageUrl(tauriCore.convertFileSrc(res.after_path) + bust),
+    ]);
+    if (reqId !== aiReqCounter) return;
+
+    session.aiBeforeImg = bImg;
+    session.aiAfterImg = aImg;
+    session.aiPreviewMeta = res;
+    if (aiPreviewDot) aiPreviewDot.style.background = 'var(--success)';
+    if (aiPreviewText) {
+      const hitTag = res.cache_hit ? 'GPU着色器秒刷' : `${Math.round(res.elapsed_ms)}ms`;
+      aiPreviewText.textContent = `真实 AI 超分 · ${res.vsr_used} (${res.sr_width}×${res.sr_height}) · ${hitTag}`;
+    }
+  } catch (err) {
+    if (reqId !== aiReqCounter) return;
+    if (aiPreviewDot) aiPreviewDot.style.background = 'var(--warning)';
+    if (aiPreviewText) aiPreviewText.textContent = `实时预览回退（${String(err).slice(0, 42)}）`;
+  } finally {
+    if (reqId === aiReqCounter) session.aiRendering = false;
+  }
+}
+
 function renderFrame() {
   if (!session.loaded) return;
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1064,6 +1148,50 @@ function renderFrame() {
   const tw = Math.round(cw * dpr), th = Math.round(ch * dpr);
   if (stageCanvas.width !== tw || stageCanvas.height !== th) { stageCanvas.width = tw; stageCanvas.height = th; }
 
+  const zoom = zoomSpring.value;
+  const splitX = splitSpring.value * cw;
+
+  // WHEN PAUSED & REAL MLX+METAL AI PREVIEW IS READY -> RENDER PIXEL-EXACT NEURAL VSR + SDR-TO-HDR!
+  if (!session.playing && session.aiBeforeImg && session.aiAfterImg) {
+    const mw = session.aiAfterImg.naturalWidth || cw;
+    const mh = session.aiAfterImg.naturalHeight || ch;
+    const s = Math.min(cw / mw, ch / mh);
+    const dw = mw * s, dh = mh * s;
+    const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#090a0d';
+    ctx.fillRect(0, 0, cw, ch);
+
+    // Left: Original SDR
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, 0, Math.max(0, splitX), ch); ctx.clip();
+    ctx.translate(cw / 2, ch / 2); ctx.scale(zoom, zoom); ctx.translate(-cw / 2, -ch / 2);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(session.aiBeforeImg, dx, dy, dw, dh);
+    ctx.restore();
+
+    // Right: REAL MLX Neural Super-Resolved + Spatial SDR-to-HDR / Log
+    ctx.save();
+    ctx.beginPath(); ctx.rect(Math.max(0, splitX), 0, Math.max(0, cw - splitX), ch); ctx.clip();
+    ctx.translate(cw / 2, ch / 2); ctx.scale(zoom, zoom); ctx.translate(-cw / 2, -ch / 2);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(session.aiAfterImg, dx, dy, dw, dh);
+    ctx.restore();
+    ctx.restore();
+
+    if (session.scopeOpen) {
+      if (bufLow.width !== 160 || bufLow.height !== 90) { bufLow.width = 160; bufLow.height = 90; }
+      if (bufHigh.width !== 160 || bufHigh.height !== 90) { bufHigh.width = 160; bufHigh.height = 90; }
+      ctxLow.drawImage(session.aiBeforeImg, 0, 0, 160, 90);
+      ctxHigh.drawImage(session.aiAfterImg, 0, 0, 160, 90);
+      renderScope();
+    }
+    return;
+  }
+
+  // Smooth real-time playback fallback while playing video
   const beforeT = Math.floor(session.timeSec * session.sourceFps) / session.sourceFps;
   const afterFps = getTargetFps();
   const afterT = Math.floor(session.timeSec * afterFps) / afterFps;
@@ -1082,7 +1210,7 @@ function renderFrame() {
   const d = img.data;
   const lut = buildTransferLUT();
   const grainAmp = (config.grain / 100) * 44;
-  const isRawLog = config.color !== 'rec709' && session.viewMode === 'raw';
+  const isRawLog = (config.color === 'apple-log' || config.color === 'davinci-wg') && session.viewMode === 'raw';
   let seed = (Math.floor(afterT * 1000) * 1664525 + 1013904223) >>> 0;
 
   for (let i = 0; i < d.length; i += 4) {
@@ -1105,9 +1233,6 @@ function renderFrame() {
 
   ctx.save();
   ctx.scale(dpr, dpr);
-  const zoom = zoomSpring.value;
-  const splitX = splitSpring.value * cw;
-
   ctx.save();
   ctx.beginPath(); ctx.rect(0, 0, Math.max(0, splitX), ch); ctx.clip();
   ctx.translate(cw / 2, ch / 2); ctx.scale(zoom, zoom); ctx.translate(-cw / 2, -ch / 2);
@@ -1190,13 +1315,25 @@ function syncUI() {
   const tfps = getTargetFps();
   resReadout.textContent = `${r.w} × ${r.h}`;
   fpsReadout.textContent = `${Math.round(session.sourceFps)} → ${tfps} fps`;
-  afterCornerTag.textContent = `成片 · ${config.resolution.toUpperCase()} ${tfps}fps`;
+
+  const colorLabels = {
+    'hdr10-pq': { tag: 'HDR10 1000nit', hint: '真 10-bit PQ · 1000 nit' },
+    'hdr-hlg':  { tag: 'HDR HLG',       hint: '真 10-bit BT.2100 HLG' },
+    'apple-log': { tag: 'Apple Log',    hint: '10-bit Rec.2020 调色灰片' },
+    'davinci-wg': { tag: 'DWG Log',     hint: '10-bit 达芬奇宽色域' },
+  };
+  const cm = colorLabels[config.color] || colorLabels['hdr10-pq'];
+  afterCornerTag.textContent = `成片 · ${config.resolution.toUpperCase()} ${tfps}fps · ${cm.tag}`;
+  const ch = document.getElementById('colorHint');
+  if (ch) ch.textContent = cm.hint;
 
   customFpsCollapse.classList.toggle('collapsed', config.fpsPreset !== 'custom');
 
-  const isLog = config.color !== 'rec709';
+  // Show Log/LUT toggle only for Log grading spaces (for HDR10/HLG always show true HDR display tone-mapped preview!)
+  const isLog = (config.color === 'apple-log' || config.color === 'davinci-wg');
   lutBarWrap.style.opacity = isLog ? '1' : '0';
   lutBarWrap.style.pointerEvents = isLog ? 'auto' : 'none';
+  if (!isLog) session.viewMode = 'lut';
 
   const fm = FORMAT_META[config.format];
   formatHint.textContent = fm.hint;
@@ -1212,9 +1349,9 @@ initSegmented('segFps', (v) => {
   syncUI();
   if (v === 'custom') setTimeout(() => inputCustomFps.focus(), 120);
 });
-initSegmented('segColor', (v) => { config.color = v; syncUI(); });
+initSegmented('segColor', (v) => { config.color = v; syncUI(); scheduleRealAiPreview(40); });
 initSegmented('segFormat', (v) => { config.format = v; syncUI(); });
-initSegmented('segLut', (v) => { session.viewMode = v; });
+initSegmented('segLut', (v) => { session.viewMode = v; scheduleRealAiPreview(40); });
 
 inputCustomFps.addEventListener('input', () => {
   const v = parseInt(inputCustomFps.value, 10);
@@ -1230,8 +1367,8 @@ inputCustomFps.addEventListener('blur', () => {
   syncUI();
 });
 
-initSlider('sliderHighlight', (v) => { config.highlight = v; document.getElementById('valHighlight').textContent = `${v}%`; });
-initSlider('sliderGrain', (v) => { config.grain = v; document.getElementById('valGrain').textContent = `${v}%`; });
+initSlider('sliderHighlight', (v) => { config.highlight = v; document.getElementById('valHighlight').textContent = `${v}%`; scheduleRealAiPreview(50); });
+initSlider('sliderGrain', (v) => { config.grain = v; document.getElementById('valGrain').textContent = `${v}%`; scheduleRealAiPreview(50); });
 initSlider('sliderQuality', (v) => { config.quality = v; document.getElementById('valQuality').textContent = `${v}`; syncUI(); });
 
 // Zoom & Scope toggles
@@ -1273,8 +1410,17 @@ const syncPlayIcon = () => {
 btnPlay.addEventListener('pointerdown', () => {
   session.playing = !session.playing;
   if (session.customMedia) {
-    if (session.playing) session.customMedia.play().catch(() => {});
-    else session.customMedia.pause();
+    if (session.playing) {
+      session.customMedia.play().catch(() => {});
+      if (aiPreviewDot) aiPreviewDot.style.background = 'var(--warning)';
+      if (aiPreviewText) aiPreviewText.textContent = '播放中 · 暂停或拖动进度条查看真实 AI 超分帧';
+    } else {
+      session.customMedia.pause();
+      session.timeSec = session.customMedia.currentTime || session.timeSec;
+      scheduleRealAiPreview(30);
+    }
+  } else if (!session.playing) {
+    scheduleRealAiPreview(30);
   }
   syncPlayIcon();
 });
@@ -1294,10 +1440,19 @@ const scrub = (e) => {
   }
   updateTimeUI();
 };
-timelineTrack.addEventListener('pointerdown', (e) => { timelineTrack.setPointerCapture(e.pointerId); scrubbing = true; scrub(e); });
+timelineTrack.addEventListener('pointerdown', (e) => {
+  timelineTrack.setPointerCapture(e.pointerId);
+  scrubbing = true;
+  if (session.playing) {
+    session.playing = false;
+    if (session.customMedia) session.customMedia.pause();
+    syncPlayIcon();
+  }
+  scrub(e);
+});
 timelineTrack.addEventListener('pointermove', (e) => { if (scrubbing) scrub(e); });
-timelineTrack.addEventListener('pointerup', () => scrubbing = false);
-timelineTrack.addEventListener('pointercancel', () => scrubbing = false);
+timelineTrack.addEventListener('pointerup', () => { scrubbing = false; scheduleRealAiPreview(80); });
+timelineTrack.addEventListener('pointercancel', () => { scrubbing = false; scheduleRealAiPreview(80); });
 
 // Real Native Zero-Copy Export Flow
 const idleFooter = document.getElementById('idleFooter');

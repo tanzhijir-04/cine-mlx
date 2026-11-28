@@ -5,8 +5,8 @@ mod native_bridge;
 use models::{DownloadManager, ModelInfo, delete_model_weights, list_model_catalog, model_weight_path};
 use monitor::{ResourceMonitor, ResourceSnapshot};
 use native_bridge::{
-    ExportRequest, MediaMetadata, clear_cache, execute_native_export, probe_media_file,
-    request_cancel, set_paused,
+    ExportRequest, MediaMetadata, PreviewRequest, PreviewResponse, clear_cache,
+    execute_native_export, execute_native_preview, probe_media_file, request_cancel, set_paused,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,6 +81,20 @@ fn get_sample_video_path() -> Option<String> {
 }
 
 #[tauri::command]
+async fn render_preview_frame(mut req: PreviewRequest) -> Result<PreviewResponse, String> {
+    if req.weights_path.is_none() && req.model_id != "metal-fast" {
+        let p = model_weight_path(&req.model_id);
+        if p.exists() {
+            req.weights_path = Some(p.to_string_lossy().into_owned());
+        }
+    }
+    tokio::task::spawn_blocking(move || execute_native_preview(req))
+        .await
+        .map_err(|e| format!("预览线程异常：{e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn start_export(app: AppHandle, mut req: ExportRequest) -> Result<(), String> {
     if req.weights_path.is_none() && req.model_id != "metal-fast" {
         let p = model_weight_path(&req.model_id);
@@ -143,6 +157,7 @@ pub fn run() {
             delete_model,
             probe_media,
             get_sample_video_path,
+            render_preview_frame,
             start_export,
             pause_export,
             cancel_export,

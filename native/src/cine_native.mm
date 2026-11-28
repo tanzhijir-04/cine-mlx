@@ -1,4 +1,5 @@
 #import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -46,11 +47,21 @@ struct VfiParams {
     uint32_t out_offset;
 };
 
+struct IllumParams {
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t illum_w;
+    uint32_t illum_h;
+    uint32_t batch_offset_elems;
+};
+
 struct FusedPostParams {
     uint32_t src_w;
     uint32_t src_h;
     uint32_t dst_w;
     uint32_t dst_h;
+    uint32_t illum_w;
+    uint32_t illum_h;
     uint32_t batch_offset_elems;
     int32_t color_space;
     float itm_strength;
@@ -59,21 +70,53 @@ struct FusedPostParams {
     float fast_detail;
     uint32_t frame_seed;
     uint32_t chroma_sub_y;
+    int32_t view_mode;
 };
 
 // ============================================================================
-// Native C++ MLX Real-ESRGAN (SRVGGNetCompact) with mx::compile + Micro-Batch
+// Unified Native C++ MLX Super-Resolution Engine
+// Supports BOTH:
+//   1. SRVGGNetCompact (Real-ESRGAN-general-x4v3 & WDN denoise)
+//   2. RRDBNet (Real-ESRGAN-x4plus 23-block & Real-ESRGAN-anime-6B 6-block!)
 // ============================================================================
-struct SRVGGNetCompact {
+struct RDBWeights {
+    std::vector<mx::array> w; // 5 conv weights
+    std::vector<mx::array> b; // 5 conv biases
+};
+
+struct RRDBWeights {
+    RDBWeights rdb[3];
+};
+
+static mx::array nearest_upsample_2x(const mx::array& x) {
+    // x: [B, H, W, C] -> [B, H*2, W*2, C]
+    int B = x.shape(0), H = x.shape(1), W = x.shape(2), C = x.shape(3);
+    mx::array r = mx::reshape(x, {B, H, 1, W, 1, C});
+    r = mx::broadcast_to(r, {B, H, 2, W, 2, C});
+    return mx::reshape(r, {B, H * 2, W * 2, C});
+}
+
+static mx::array leaky_relu_fp16(const mx::array& x, float neg_slope = 0.2f) {
+    mx::array zero = mx::array(0.0f, mx::float16);
+    mx::array slope = mx::array(neg_slope, mx::float16);
+    return mx::maximum(x, zero) + slope * mx::minimum(x, zero);
+}
+
+struct UnifiedMlxVSR {
+    enum class Kind { None, SRVGGCompact, RRDBNet };
+    Kind kind = Kind::None;
     int upscale = 4;
-    std::vector<mx::array> conv_w;
-    std::vector<mx::array> conv_b;
-    std::vector<mx::array> prelu_a;
+    int num_blocks = 0;
+    std::string loaded_path;
+    std::string display_name = "metal-catmull-rom";
+
+    // Compiled single-tile/batch forward function
     std::function<std::vector<mx::array>(const std::vector<mx::array>&)> compiled_fn;
-    bool loaded = false;
 
     bool load(const std::string& weights_path) {
         if (weights_path.empty()) return false;
+        if (kind != Kind::None && loaded_path == weights_path) return true;
+
         std::ifstream f(weights_path);
         if (!f.good()) return false;
         f.close();
@@ -82,132 +125,231 @@ struct SRVGGNetCompact {
             auto [raw, meta] = mx::load_safetensors(weights_path);
             if (raw.empty()) return false;
 
-            std::set<int> conv_indices;
-            std::string prefix;
-            for (const auto& [k, v] : raw) {
-                for (const char* cand : {"body.", "convs."}) {
-                    std::string cs(cand);
-                    if (k.rfind(cs, 0) == 0 && k.size() > cs.size() + 7 &&
-                        k.compare(k.size() - 7, 7, ".weight") == 0 && v.ndim() == 4) {
-                        std::string mid = k.substr(cs.size(), k.size() - cs.size() - 7);
-                        bool all_digits = !mid.empty() &&
-                            std::all_of(mid.begin(), mid.end(), ::isdigit);
-                        if (all_digits) {
-                            conv_indices.insert(std::stoi(mid));
-                            prefix = cs;
-                        }
-                    }
-                }
+            // Detect RRDBNet (Real-ESRGAN-x4plus / anime-6B)
+            if (raw.count("conv_first.weight") && raw.count("conv_last.weight") && raw.count("conv_up1.weight")) {
+                return load_rrdb(raw, weights_path);
             }
-            if (conv_indices.size() < 3) return false;
-
-            std::vector<int> sorted_idx(conv_indices.begin(), conv_indices.end());
-            const auto& first_w = raw.at(prefix + std::to_string(sorted_idx.front()) + ".weight");
-            const auto& last_w = raw.at(prefix + std::to_string(sorted_idx.back()) + ".weight");
-
-            bool is_oihw = false;
-            if (first_w.shape(1) == 3 && first_w.shape(2) == 3 && first_w.shape(3) == 3) {
-                const auto& sec_w = raw.at(prefix + std::to_string(sorted_idx[1]) + ".weight");
-                is_oihw = (sec_w.shape(2) == 3 && sec_w.shape(3) == 3 && sec_w.shape(1) > 3);
-            } else {
-                is_oihw = (first_w.shape(1) == 3 && first_w.shape(3) != 3);
-            }
-
-            upscale = int(std::round(std::sqrt(double(last_w.shape(0)) / 3.0)));
-            if (upscale != 2 && upscale != 4) return false;
-
-            conv_w.clear();
-            conv_b.clear();
-            prelu_a.clear();
-
-            for (size_t i = 0; i < sorted_idx.size(); ++i) {
-                int bi = sorted_idx[i];
-                mx::array w = raw.at(prefix + std::to_string(bi) + ".weight");
-                if (is_oihw) {
-                    w = mx::transpose(w, {0, 2, 3, 1});
-                }
-                conv_w.push_back(mx::astype(w, mx::float16));
-
-                std::string bk = prefix + std::to_string(bi) + ".bias";
-                if (raw.count(bk)) {
-                    conv_b.push_back(mx::astype(raw.at(bk), mx::float16));
-                } else {
-                    conv_b.push_back(mx::zeros({w.shape(0)}, mx::float16));
-                }
-
-                if (i + 1 < sorted_idx.size()) {
-                    std::string pk = prefix + std::to_string(bi + 1) + ".weight";
-                    if (raw.count(pk)) {
-                        prelu_a.push_back(mx::astype(raw.at(pk), mx::float16));
-                    } else {
-                        prelu_a.push_back(mx::full({w.shape(0)}, 0.25f, mx::float16));
-                    }
-                }
-            }
-
-            mx::eval(conv_w);
-            mx::eval(conv_b);
-            mx::eval(prelu_a);
-
-            // Compile the entire 34-layer Real-ESRGAN graph with MLX Metal fusion!
-            auto weights_w = conv_w;
-            auto weights_b = conv_b;
-            auto alphas = prelu_a;
-            int r = upscale;
-
-            compiled_fn = mx::compile(
-                [weights_w, weights_b, alphas, r](const std::vector<mx::array>& inputs) -> std::vector<mx::array> {
-                    mx::array x = inputs[0]; // [B, H, W, 3] float16
-                    mx::array out = x;
-                    mx::array zero = mx::array(0.0f, mx::float16);
-                    mx::array one = mx::array(1.0f, mx::float16);
-
-                    for (size_t i = 0; i + 1 < weights_w.size(); ++i) {
-                        out = mx::conv2d(out, weights_w[i], {1, 1}, {1, 1}) + weights_b[i];
-                        out = mx::maximum(out, zero) + alphas[i] * mx::minimum(out, zero);
-                    }
-                    out = mx::conv2d(out, weights_w.back(), {1, 1}, {1, 1}) + weights_b.back();
-
-                    // PixelShuffle: [B, H, W, 3*r*r] -> [B, H*r, W*r, 3]
-                    int B = out.shape(0);
-                    int H = out.shape(1);
-                    int W = out.shape(2);
-                    out = mx::reshape(out, {B, H, W, 3, r, r});
-                    out = mx::transpose(out, {0, 1, 4, 2, 5, 3});
-                    out = mx::reshape(out, {B, H * r, W * r, 3});
-
-                    // Nearest/repeat base skip residual (super fast on GPU; exact bicubic happens in Metal fused shader)
-                    // Wait: Real-ESRGAN-general-x4v3 residual skip is nearest/bilinear:
-                    // using repeat along H and W is fast and clean for small residual, or bilinear:
-                    mx::array base = mx::reshape(x, {B, H, 1, W, 1, 3});
-                    base = mx::broadcast_to(base, {B, H, r, W, r, 3});
-                    base = mx::reshape(base, {B, H * r, W * r, 3});
-
-                    out = mx::clip(out + base, zero, one);
-                    return {out};
-                },
-                /*shapeless=*/false
-            );
-
-            loaded = true;
-            return true;
+            // Otherwise try SRVGGNetCompact (Real-ESRGAN-general-x4v3 / wdn)
+            return load_srvgg(raw, weights_path);
         } catch (...) {
-            loaded = false;
+            kind = Kind::None;
+            loaded_path.clear();
             return false;
         }
     }
 
-    mx::array forward_batch(const mx::array& batch_fp16, int tile_size) {
+    static mx::array to_ohwi_fp16(const mx::array& w, bool is_oihw) {
+        mx::array t = is_oihw ? mx::transpose(w, {0, 2, 3, 1}) : w;
+        return mx::astype(t, mx::float16);
+    }
+
+    bool load_rrdb(const std::unordered_map<std::string, mx::array>& raw, const std::string& path) {
+        const auto& cf = raw.at("conv_first.weight");
+        bool is_oihw = (cf.shape(1) == 3 && cf.shape(3) != 3);
+
+        std::set<int> block_ids;
+        for (const auto& [k, _] : raw) {
+            if (k.rfind("body.", 0) == 0) {
+                size_t dot = k.find('.', 5);
+                if (dot != std::string::npos) {
+                    std::string id_s = k.substr(5, dot - 5);
+                    if (!id_s.empty() && std::all_of(id_s.begin(), id_s.end(), ::isdigit)) {
+                        block_ids.insert(std::stoi(id_s));
+                    }
+                }
+            }
+        }
+        if (block_ids.empty()) return false;
+
+        auto conv_first_w = to_ohwi_fp16(raw.at("conv_first.weight"), is_oihw);
+        auto conv_first_b = mx::astype(raw.at("conv_first.bias"), mx::float16);
+        auto conv_body_w  = to_ohwi_fp16(raw.at("conv_body.weight"), is_oihw);
+        auto conv_body_b  = mx::astype(raw.at("conv_body.bias"), mx::float16);
+        auto conv_up1_w   = to_ohwi_fp16(raw.at("conv_up1.weight"), is_oihw);
+        auto conv_up1_b   = mx::astype(raw.at("conv_up1.bias"), mx::float16);
+        auto conv_up2_w   = to_ohwi_fp16(raw.at("conv_up2.weight"), is_oihw);
+        auto conv_up2_b   = mx::astype(raw.at("conv_up2.bias"), mx::float16);
+        auto conv_hr_w    = to_ohwi_fp16(raw.at("conv_hr.weight"), is_oihw);
+        auto conv_hr_b    = mx::astype(raw.at("conv_hr.bias"), mx::float16);
+        auto conv_last_w  = to_ohwi_fp16(raw.at("conv_last.weight"), is_oihw);
+        auto conv_last_b  = mx::astype(raw.at("conv_last.bias"), mx::float16);
+
+        std::vector<RRDBWeights> blocks;
+        blocks.reserve(block_ids.size());
+        std::vector<mx::array> to_eval = {
+            conv_first_w, conv_first_b, conv_body_w, conv_body_b,
+            conv_up1_w, conv_up1_b, conv_up2_w, conv_up2_b,
+            conv_hr_w, conv_hr_b, conv_last_w, conv_last_b
+        };
+
+        for (int bi : block_ids) {
+            RRDBWeights rrdb;
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 1; c <= 5; ++c) {
+                    std::string pfx = "body." + std::to_string(bi) + ".rdb" + std::to_string(r + 1) + ".conv" + std::to_string(c);
+                    auto w = to_ohwi_fp16(raw.at(pfx + ".weight"), is_oihw);
+                    auto b = mx::astype(raw.at(pfx + ".bias"), mx::float16);
+                    to_eval.push_back(w);
+                    to_eval.push_back(b);
+                    rrdb.rdb[r].w.push_back(std::move(w));
+                    rrdb.rdb[r].b.push_back(std::move(b));
+                }
+            }
+            blocks.push_back(std::move(rrdb));
+        }
+        mx::eval(to_eval);
+
+        num_blocks = int(blocks.size());
+        upscale = 4;
+        kind = Kind::RRDBNet;
+        loaded_path = path;
+        display_name = "realesrgan-rrdb-" + std::to_string(num_blocks) + "B-mlx";
+
+        auto shared_blocks = std::make_shared<std::vector<RRDBWeights>>(std::move(blocks));
+        // Note: For 23-block RRDBNet (345 conv layers), uncompiled lazy Metal execution or
+        // block-level execution avoids huge compile graph startup time while running 100% on Metal GPU!
+        compiled_fn = [shared_blocks, conv_first_w, conv_first_b, conv_body_w, conv_body_b,
+                       conv_up1_w, conv_up1_b, conv_up2_w, conv_up2_b,
+                       conv_hr_w, conv_hr_b, conv_last_w, conv_last_b](
+                          const std::vector<mx::array>& inputs) -> std::vector<mx::array> {
+            mx::array x = inputs[0];
+            mx::array scale_02 = mx::array(0.2f, mx::float16);
+            mx::array zero = mx::array(0.0f, mx::float16);
+            mx::array one = mx::array(1.0f, mx::float16);
+
+            mx::array feat = mx::conv2d(x, conv_first_w, {1, 1}, {1, 1}) + conv_first_b;
+            mx::array trunk = feat;
+
+            int bi = 0;
+            for (const auto& rrdb : *shared_blocks) {
+                mx::array h = trunk;
+                for (int r = 0; r < 3; ++r) {
+                    const auto& rdb = rrdb.rdb[r];
+                    mx::array x1 = leaky_relu_fp16(mx::conv2d(h, rdb.w[0], {1, 1}, {1, 1}) + rdb.b[0]);
+                    mx::array x2 = leaky_relu_fp16(mx::conv2d(mx::concatenate({h, x1}, -1), rdb.w[1], {1, 1}, {1, 1}) + rdb.b[1]);
+                    mx::array x3 = leaky_relu_fp16(mx::conv2d(mx::concatenate({h, x1, x2}, -1), rdb.w[2], {1, 1}, {1, 1}) + rdb.b[2]);
+                    mx::array x4 = leaky_relu_fp16(mx::conv2d(mx::concatenate({h, x1, x2, x3}, -1), rdb.w[3], {1, 1}, {1, 1}) + rdb.b[3]);
+                    mx::array x5 = mx::conv2d(mx::concatenate({h, x1, x2, x3, x4}, -1), rdb.w[4], {1, 1}, {1, 1}) + rdb.b[4];
+                    h = h + x5 * scale_02;
+                }
+                trunk = trunk + h * scale_02;
+                // Periodic eval every 6 RRDB blocks keeps peak graph memory tight on 32GB Mac
+                if ((++bi % 6) == 0) {
+                    mx::eval(trunk);
+                }
+            }
+
+            trunk = mx::conv2d(trunk, conv_body_w, {1, 1}, {1, 1}) + conv_body_b;
+            feat = feat + trunk;
+            feat = leaky_relu_fp16(mx::conv2d(nearest_upsample_2x(feat), conv_up1_w, {1, 1}, {1, 1}) + conv_up1_b);
+            feat = leaky_relu_fp16(mx::conv2d(nearest_upsample_2x(feat), conv_up2_w, {1, 1}, {1, 1}) + conv_up2_b);
+            feat = leaky_relu_fp16(mx::conv2d(feat, conv_hr_w, {1, 1}, {1, 1}) + conv_hr_b);
+            mx::array out = mx::clip(mx::conv2d(feat, conv_last_w, {1, 1}, {1, 1}) + conv_last_b, zero, one);
+            return {out};
+        };
+        return true;
+    }
+
+    bool load_srvgg(const std::unordered_map<std::string, mx::array>& raw, const std::string& path) {
+        std::set<int> conv_indices;
+        std::string prefix;
+        for (const auto& [k, v] : raw) {
+            for (const char* cand : {"body.", "convs."}) {
+                std::string cs(cand);
+                if (k.rfind(cs, 0) == 0 && k.size() > cs.size() + 7 &&
+                    k.compare(k.size() - 7, 7, ".weight") == 0 && v.ndim() == 4) {
+                    std::string mid = k.substr(cs.size(), k.size() - cs.size() - 7);
+                    if (!mid.empty() && std::all_of(mid.begin(), mid.end(), ::isdigit)) {
+                        conv_indices.insert(std::stoi(mid));
+                        prefix = cs;
+                    }
+                }
+            }
+        }
+        if (conv_indices.size() < 3) return false;
+
+        std::vector<int> sorted_idx(conv_indices.begin(), conv_indices.end());
+        const auto& first_w = raw.at(prefix + std::to_string(sorted_idx.front()) + ".weight");
+        const auto& last_w = raw.at(prefix + std::to_string(sorted_idx.back()) + ".weight");
+
+        bool is_oihw = false;
+        if (first_w.shape(1) == 3 && first_w.shape(2) == 3 && first_w.shape(3) == 3) {
+            const auto& sec_w = raw.at(prefix + std::to_string(sorted_idx[1]) + ".weight");
+            is_oihw = (sec_w.shape(2) == 3 && sec_w.shape(3) == 3 && sec_w.shape(1) > 3);
+        } else {
+            is_oihw = (first_w.shape(1) == 3 && first_w.shape(3) != 3);
+        }
+
+        upscale = int(std::round(std::sqrt(double(last_w.shape(0)) / 3.0)));
+        if (upscale != 2 && upscale != 4) return false;
+
+        std::vector<mx::array> conv_w, conv_b, prelu_a;
+        for (size_t i = 0; i < sorted_idx.size(); ++i) {
+            int bi = sorted_idx[i];
+            conv_w.push_back(to_ohwi_fp16(raw.at(prefix + std::to_string(bi) + ".weight"), is_oihw));
+            std::string bk = prefix + std::to_string(bi) + ".bias";
+            conv_b.push_back(raw.count(bk) ? mx::astype(raw.at(bk), mx::float16)
+                                           : mx::zeros({conv_w.back().shape(0)}, mx::float16));
+            if (i + 1 < sorted_idx.size()) {
+                std::string pk = prefix + std::to_string(bi + 1) + ".weight";
+                prelu_a.push_back(raw.count(pk) ? mx::astype(raw.at(pk), mx::float16)
+                                                : mx::full({conv_w.back().shape(0)}, 0.25f, mx::float16));
+            }
+        }
+        mx::eval(conv_w);
+        mx::eval(conv_b);
+        mx::eval(prelu_a);
+
+        int r = upscale;
+        kind = Kind::SRVGGCompact;
+        num_blocks = int(conv_w.size());
+        loaded_path = path;
+        display_name = "realesrgan-x" + std::to_string(upscale) + "-compact-mlx";
+
+        compiled_fn = mx::compile(
+            [conv_w, conv_b, prelu_a, r](const std::vector<mx::array>& inputs) -> std::vector<mx::array> {
+                mx::array x = inputs[0];
+                mx::array out = x;
+                mx::array zero = mx::array(0.0f, mx::float16);
+                mx::array one = mx::array(1.0f, mx::float16);
+
+                for (size_t i = 0; i + 1 < conv_w.size(); ++i) {
+                    out = mx::conv2d(out, conv_w[i], {1, 1}, {1, 1}) + conv_b[i];
+                    out = mx::maximum(out, zero) + prelu_a[i] * mx::minimum(out, zero);
+                }
+                out = mx::conv2d(out, conv_w.back(), {1, 1}, {1, 1}) + conv_b.back();
+
+                int B = out.shape(0), H = out.shape(1), W = out.shape(2);
+                out = mx::reshape(out, {B, H, W, 3, r, r});
+                out = mx::transpose(out, {0, 1, 4, 2, 5, 3});
+                out = mx::reshape(out, {B, H * r, W * r, 3});
+
+                mx::array base = mx::reshape(x, {B, H, 1, W, 1, 3});
+                base = mx::broadcast_to(base, {B, H, r, W, r, 3});
+                base = mx::reshape(base, {B, H * r, W * r, 3});
+
+                return {mx::clip(out + base, zero, one)};
+            },
+            /*shapeless=*/false
+        );
+        return true;
+    }
+
+    mx::array forward_batch(const mx::array& batch_fp16, int requested_tile) {
         int B = batch_fp16.shape(0);
         int H = batch_fp16.shape(1);
         int W = batch_fp16.shape(2);
+
+        // RRDBNet 23-block uses deeper intermediate feature maps -> cap tile size safely
+        int tile_size = (kind == Kind::RRDBNet && num_blocks >= 12)
+            ? std::min(requested_tile, 320)
+            : requested_tile;
 
         if (H <= tile_size && W <= tile_size) {
             return compiled_fn({batch_fp16})[0];
         }
 
-        // Overlap-tiled batched inference for 4K/6K inputs so GPU memory stays bounded
-        int overlap = 24;
+        int overlap = 20;
         int step = std::max(64, tile_size - overlap * 2);
         int out_h = H * upscale;
         int out_w = W * upscale;
@@ -222,7 +364,6 @@ struct SRVGGNetCompact {
             if (xs.back() + tile_size >= W) break;
         }
 
-        // Assemble via CPU-side tile buffer in unified memory (only for >tile_size inputs)
         mx::array full_out = mx::zeros({B, out_h, out_w, 3}, mx::float32);
         mx::array full_w = mx::zeros({1, out_h, out_w, 1}, mx::float32);
         mx::eval(full_out, full_w);
@@ -237,11 +378,9 @@ struct SRVGGNetCompact {
                 mx::array pred = mx::astype(compiled_fn({tile})[0], mx::float32);
                 mx::eval(pred);
 
-                int th = pred.shape(1);
-                int tw = pred.shape(2);
+                int th = pred.shape(1), tw = pred.shape(2);
                 const float* src_p = pred.data<float>();
-                int oy0 = y0 * upscale;
-                int ox0 = x0 * upscale;
+                int oy0 = y0 * upscale, ox0 = x0 * upscale;
                 int ov = overlap * upscale;
 
                 for (int ty = 0; ty < th; ++ty) {
@@ -269,7 +408,74 @@ struct SRVGGNetCompact {
     }
 };
 
-// Fast scene-change check on subsampled FP16 frame in unified memory (<0.05ms)
+// Shared cached Metal runtime & VSR model (instant slider updates in live preview!)
+struct MetalRuntime {
+    id<MTLDevice> device = nil;
+    id<MTLCommandQueue> queue = nil;
+    id<MTLComputePipelineState> psoExtract = nil;
+    id<MTLComputePipelineState> psoVfi = nil;
+    id<MTLComputePipelineState> psoIllum = nil;
+    id<MTLComputePipelineState> psoFusedExport = nil;
+    id<MTLComputePipelineState> psoFusedPreview = nil;
+    std::string loadedShaderPath;
+
+    bool ensure(const char* shader_path, std::string& err) {
+        if (device && loadedShaderPath == shader_path) return true;
+        device = MTLCreateSystemDefaultDevice();
+        if (!device) { err = "No Metal GPU device available"; return false; }
+        queue = [device newCommandQueue];
+
+        NSError* nsErr = nil;
+        NSString* sp = [NSString stringWithUTF8String:shader_path];
+        NSString* src = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:&nsErr];
+        if (!src) {
+            err = std::string("Failed to read Metal shader: ") + (nsErr ? nsErr.localizedDescription.UTF8String : "unknown");
+            return false;
+        }
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        if (@available(macOS 15.0, *)) {
+            opts.mathMode = MTLMathModeFast;
+        }
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:opts error:&nsErr];
+        if (!lib) {
+            err = std::string("Metal shader compile failed: ") + (nsErr ? nsErr.localizedDescription.UTF8String : "unknown");
+            return false;
+        }
+        auto makePSO = [&](NSString* n) -> id<MTLComputePipelineState> {
+            id<MTLFunction> fn = [lib newFunctionWithName:n];
+            return fn ? [device newComputePipelineStateWithFunction:fn error:&nsErr] : nil;
+        };
+        psoExtract = makePSO(@"bgra_tex_to_fp16_rgb");
+        psoVfi = makePSO(@"vfi_lk_interpolate");
+        psoIllum = makePSO(@"itm_build_illum_map");
+        psoFusedExport = makePSO(@"fused_resize_itm_log_yuv10");
+        psoFusedPreview = makePSO(@"fused_preview_rgba8");
+        if (!psoExtract || !psoVfi || !psoIllum || !psoFusedExport || !psoFusedPreview) {
+            err = "Failed to build Metal compute pipelines";
+            return false;
+        }
+        loadedShaderPath = shader_path;
+        return true;
+    }
+};
+
+struct PreviewCache {
+    std::string key; // input_path | quantized time | weights_path | use_realesrgan
+    uint32_t src_w = 0, src_h = 0;
+    uint32_t sr_w = 0, sr_h = 0;
+    uint32_t illum_w = 0, illum_h = 0;
+    float ema_hi = 0.85f;
+    std::string vsr_used;
+    id<MTLBuffer> beforeFp16 = nil;
+    id<MTLBuffer> srFp16 = nil;
+    id<MTLBuffer> illumBuf = nil;
+};
+
+std::mutex g_engine_mtx;
+MetalRuntime g_metal;
+UnifiedMlxVSR g_vsr;
+PreviewCache g_preview_cache;
+
 static bool detect_scene_cut_fp16(const __fp16* a, const __fp16* b, uint32_t w, uint32_t h) {
     double sum_diff = 0.0;
     uint32_t count = 0;
@@ -287,7 +493,6 @@ static bool detect_scene_cut_fp16(const __fp16* a, const __fp16* b, uint32_t w, 
     return count > 0 && (sum_diff / double(count)) > 0.24;
 }
 
-// Fast highlight anchor estimate on subsampled FP16 frame (<0.05ms, zero GPU sync!)
 static float estimate_highlight_anchor_fp16(const __fp16* f, uint32_t w, uint32_t h) {
     double hi_sum = 0.0;
     uint32_t hi_cnt = 0;
@@ -314,7 +519,6 @@ struct WorkBatch {
     std::vector<uint32_t> frame_idx;
 };
 
-// Global live telemetry & interactive cancel/pause controls for Desktop Resource Monitor
 std::atomic<bool> g_cancel_requested{false};
 std::atomic<bool> g_pause_requested{false};
 std::atomic<bool> g_is_exporting{false};
@@ -325,12 +529,11 @@ std::atomic<double> g_current_fps{0.0};
 } // namespace
 
 // ============================================================================
-// Public C ABI Implementation
+// Public C ABI
 // ============================================================================
 extern "C" int32_t cine_native_get_info(const char* weights_path, CineNativeInfo* out_info) {
     if (!out_info) return -1;
     std::memset(out_info, 0, sizeof(*out_info));
-
     @autoreleasepool {
         std::snprintf(out_info->mlx_version, sizeof(out_info->mlx_version), "%s", mx::version());
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -350,7 +553,6 @@ extern "C" int32_t cine_native_get_info(const char* weights_path, CineNativeInfo
 extern "C" int32_t cine_native_get_live_stats(CineLiveStats* out_stats) {
     if (!out_stats) return -1;
     std::memset(out_stats, 0, sizeof(*out_stats));
-
     @autoreleasepool {
         out_stats->mlx_active_mb = double(mx::get_active_memory()) / (1024.0 * 1024.0);
         out_stats->mlx_peak_mb = double(mx::get_peak_memory()) / (1024.0 * 1024.0);
@@ -380,10 +582,241 @@ extern "C" void cine_native_set_paused(int32_t paused) {
 }
 
 extern "C" void cine_native_clear_cache(void) {
+    std::lock_guard<std::mutex> lk(g_engine_mtx);
+    g_preview_cache = PreviewCache{};
     mx::clear_cache();
     mx::reset_peak_memory();
 }
 
+// ============================================================================
+// REAL MLX VSR + 2-PASS SPATIAL SDR-TO-HDR LIVE PREVIEW RENDERER
+// ============================================================================
+extern "C" int32_t cine_native_render_preview(
+    const CinePreviewParams* params,
+    CinePreviewResult* out_result
+) {
+    if (!params || !out_result) return -1;
+    std::memset(out_result, 0, sizeof(*out_result));
+    auto fail = [&](const std::string& msg) -> int32_t {
+        std::snprintf(out_result->error_msg, sizeof(out_result->error_msg), "%s", msg.c_str());
+        return -1;
+    };
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(g_engine_mtx);
+
+    @autoreleasepool {
+        std::string err;
+        if (!g_metal.ensure(params->shader_path, err)) return fail(err);
+        id<MTLDevice> device = g_metal.device;
+        id<MTLCommandQueue> queue = g_metal.queue;
+
+        std::string wpath = (params->use_realesrgan && params->weights_path) ? params->weights_path : "";
+        int timeBucket = int(std::round(params->time_sec * 10.0));
+        std::string cacheKey = std::string(params->input_path) + "|" + std::to_string(timeBucket) + "|" + wpath;
+
+        bool cacheHit = (g_preview_cache.key == cacheKey && g_preview_cache.srFp16 != nil && g_preview_cache.beforeFp16 != nil);
+
+        if (!cacheHit) {
+            // Decode exact frame at time_sec via AVAssetImageGenerator
+            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:params->input_path]];
+            AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url options:nil];
+            AVAssetImageGenerator* gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+            gen.appliesPreferredTrackTransform = YES;
+            gen.requestedTimeToleranceBefore = CMTimeMakeWithSeconds(0.08, 600);
+            gen.requestedTimeToleranceAfter = CMTimeMakeWithSeconds(0.08, 600);
+
+            NSError* nsErr = nil;
+            CMTime reqTime = CMTimeMakeWithSeconds(std::max(0.0, params->time_sec), 600);
+            CGImageRef cgImg = [gen copyCGImageAtTime:reqTime actualTime:nullptr error:&nsErr];
+            if (!cgImg) {
+                return fail(std::string("预览抽帧失败: ") + (nsErr ? nsErr.localizedDescription.UTF8String : "unknown"));
+            }
+
+            uint32_t srcW = uint32_t(CGImageGetWidth(cgImg));
+            uint32_t srcH = uint32_t(CGImageGetHeight(cgImg));
+            // Cap input frame width to 960px for responsive interactive neural preview (still 4x -> 3840px!)
+            if (srcW > 960) {
+                double sc = 960.0 / double(srcW);
+                srcW = 960;
+                srcH = std::max(2u, uint32_t(std::round(double(srcH) * sc)) & ~1u);
+            }
+
+            std::vector<uint8_t> rgba8(size_t(srcW) * size_t(srcH) * 4);
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef cgCtx = CGBitmapContextCreate(
+                rgba8.data(), srcW, srcH, 8, srcW * 4, cs,
+                kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+            );
+            CGContextSetInterpolationQuality(cgCtx, kCGInterpolationHigh);
+            CGContextDrawImage(cgCtx, CGRectMake(0, 0, srcW, srcH), cgImg);
+            CGContextRelease(cgCtx);
+            CGColorSpaceRelease(cs);
+            CGImageRelease(cgImg);
+
+            // Convert RGBA8 -> Shared FP16 RGB buffer
+            size_t inElems = size_t(srcW) * size_t(srcH) * 3;
+            id<MTLBuffer> beforeBuf = [device newBufferWithLength:inElems * sizeof(__fp16)
+                                                          options:MTLResourceStorageModeShared];
+            __fp16* dst16 = static_cast<__fp16*>(beforeBuf.contents);
+            for (size_t i = 0, n = size_t(srcW) * size_t(srcH); i < n; ++i) {
+                dst16[i * 3 + 0] = __fp16(float(rgba8[i * 4 + 0]) * (1.0f / 255.0f));
+                dst16[i * 3 + 1] = __fp16(float(rgba8[i * 4 + 1]) * (1.0f / 255.0f));
+                dst16[i * 3 + 2] = __fp16(float(rgba8[i * 4 + 2]) * (1.0f / 255.0f));
+            }
+
+            float emaHi = estimate_highlight_anchor_fp16(dst16, srcW, srcH);
+
+            // Run REAL MLX C++ Super-Resolution Model (SRVGGNetCompact OR RRDBNet 23B / 6B!)
+            uint32_t srW = srcW, srH = srcH;
+            id<MTLBuffer> srBuf = beforeBuf;
+            std::string usedName = "metal-catmull-rom-detail";
+
+            if (!wpath.empty() && g_vsr.load(wpath)) {
+                mx::array inArr(
+                    beforeBuf.contents,
+                    {1, int(srcH), int(srcW), 3},
+                    mx::float16,
+                    [](void*) {}
+                );
+                mx::array srOut = g_vsr.forward_batch(inArr, 480);
+                mx::eval(srOut);
+                srH = uint32_t(srOut.shape(1));
+                srW = uint32_t(srOut.shape(2));
+                size_t srBytes = srOut.nbytes();
+                srBuf = [device newBufferWithLength:srBytes options:MTLResourceStorageModeShared];
+                std::memcpy(srBuf.contents, srOut.data<void>(), srBytes);
+                usedName = g_vsr.display_name;
+            }
+
+            // Build spatial illumination map on Metal GPU (1/8 resolution)
+            uint32_t illumW = std::max(16u, srW / 8u);
+            uint32_t illumH = std::max(16u, srH / 8u);
+            id<MTLBuffer> illumBuf = [device newBufferWithLength:size_t(illumW) * size_t(illumH) * sizeof(float)
+                                                         options:MTLResourceStorageModeShared];
+            {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:g_metal.psoIllum];
+                [enc setBuffer:srBuf offset:0 atIndex:0];
+                [enc setBuffer:illumBuf offset:0 atIndex:1];
+                IllumParams ip{srW, srH, illumW, illumH, 0};
+                [enc setBytes:&ip length:sizeof(ip) atIndex:2];
+                MTLSize tg = MTLSizeMake(16, 16, 1);
+                MTLSize gr = MTLSizeMake((illumW + 15) / 16, (illumH + 15) / 16, 1);
+                [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+            }
+
+            g_preview_cache.key = cacheKey;
+            g_preview_cache.src_w = srcW;
+            g_preview_cache.src_h = srcH;
+            g_preview_cache.sr_w = srW;
+            g_preview_cache.sr_h = srH;
+            g_preview_cache.illum_w = illumW;
+            g_preview_cache.illum_h = illumH;
+            g_preview_cache.ema_hi = emaHi;
+            g_preview_cache.vsr_used = usedName;
+            g_preview_cache.beforeFp16 = beforeBuf;
+            g_preview_cache.srFp16 = srBuf;
+            g_preview_cache.illumBuf = illumBuf;
+        }
+
+        // Choose crisp display resolution (up to preview_max_width, e.g. 1280px, preserving aspect ratio)
+        uint32_t maxW = std::max(320u, params->preview_max_width);
+        uint32_t outW = std::min(g_preview_cache.sr_w, maxW);
+        if (outW < g_preview_cache.src_w) outW = std::min(g_preview_cache.src_w * 2u, maxW);
+        uint32_t outH = std::max(2u, uint32_t(std::round(double(outW) * double(g_preview_cache.src_h) / double(g_preview_cache.src_w))));
+        outW &= ~1u;
+        outH &= ~1u;
+
+        size_t rgbaBytes = size_t(outW) * size_t(outH) * 4;
+        id<MTLBuffer> afterRgbaBuf = [device newBufferWithLength:rgbaBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> beforeRgbaBuf = [device newBufferWithLength:rgbaBytes options:MTLResourceStorageModeShared];
+
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize gr = MTLSizeMake((outW + 15) / 16, (outH + 15) / 16, 1);
+
+        // Render AFTER (True Super-Resolved + Spatial SDR-to-HDR/Log) and BEFORE (Original SDR resized) in ONE command buffer!
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:g_metal.psoFusedPreview];
+
+            // After pass
+            FusedPostParams fpAfter{};
+            fpAfter.src_w = g_preview_cache.sr_w;
+            fpAfter.src_h = g_preview_cache.sr_h;
+            fpAfter.dst_w = outW;
+            fpAfter.dst_h = outH;
+            fpAfter.illum_w = g_preview_cache.illum_w;
+            fpAfter.illum_h = g_preview_cache.illum_h;
+            fpAfter.batch_offset_elems = 0;
+            fpAfter.color_space = params->color_space;
+            fpAfter.itm_strength = params->itm_strength;
+            fpAfter.ema_hi = g_preview_cache.ema_hi;
+            fpAfter.grain = params->grain;
+            fpAfter.fast_detail = (g_preview_cache.vsr_used == "metal-catmull-rom-detail") ? 0.38f : 0.0f;
+            fpAfter.frame_seed = uint32_t(timeBucket + 7);
+            fpAfter.chroma_sub_y = 2;
+            fpAfter.view_mode = params->view_mode;
+
+            [enc setBuffer:g_preview_cache.srFp16 offset:0 atIndex:0];
+            [enc setBuffer:g_preview_cache.illumBuf offset:0 atIndex:1];
+            [enc setBytes:&fpAfter length:sizeof(fpAfter) atIndex:2];
+            [enc setBuffer:afterRgbaBuf offset:0 atIndex:3];
+            [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
+
+            // Before pass (raw original SDR, zero enhancement, Rec.709 passthrough)
+            FusedPostParams fpBefore = fpAfter;
+            fpBefore.src_w = g_preview_cache.src_w;
+            fpBefore.src_h = g_preview_cache.src_h;
+            fpBefore.color_space = 4; // Rec.709
+            fpBefore.itm_strength = 0.0f;
+            fpBefore.grain = 0.0f;
+            fpBefore.fast_detail = 0.0f;
+            fpBefore.view_mode = 0;
+
+            [enc setBuffer:g_preview_cache.beforeFp16 offset:0 atIndex:0];
+            [enc setBuffer:g_preview_cache.illumBuf offset:0 atIndex:1];
+            [enc setBytes:&fpBefore length:sizeof(fpBefore) atIndex:2];
+            [enc setBuffer:beforeRgbaBuf offset:0 atIndex:3];
+            [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
+
+            [enc endEncoding];
+        }
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        out_result->width = outW;
+        out_result->height = outH;
+        out_result->sr_width = g_preview_cache.sr_w;
+        out_result->sr_height = g_preview_cache.sr_h;
+        out_result->cache_hit = cacheHit ? 1 : 0;
+        out_result->rgba_bytes = rgbaBytes;
+        out_result->rgba_before = static_cast<uint8_t*>(std::malloc(rgbaBytes));
+        out_result->rgba_after = static_cast<uint8_t*>(std::malloc(rgbaBytes));
+        std::memcpy(out_result->rgba_before, beforeRgbaBuf.contents, rgbaBytes);
+        std::memcpy(out_result->rgba_after, afterRgbaBuf.contents, rgbaBytes);
+        std::snprintf(out_result->vsr_used, sizeof(out_result->vsr_used), "%s", g_preview_cache.vsr_used.c_str());
+
+        auto t1 = std::chrono::steady_clock::now();
+        out_result->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    return 0;
+}
+
+extern "C" void cine_native_free_preview(CinePreviewResult* res) {
+    if (!res) return;
+    if (res->rgba_before) { std::free(res->rgba_before); res->rgba_before = nullptr; }
+    if (res->rgba_after)  { std::free(res->rgba_after);  res->rgba_after = nullptr; }
+}
+
+// ============================================================================
+// FULL ZERO-COPY VIDEO EXPORT PIPELINE (VideoToolbox + Metal + MLX C++)
+// ============================================================================
 extern "C" int32_t cine_native_enhance(
     const CineEnhanceParams* params,
     CineProgressCb progress_cb,
@@ -407,82 +840,40 @@ extern "C" int32_t cine_native_enhance(
     g_current_fps.store(0.0);
 
     auto t0 = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> engLock(g_engine_mtx);
 
     @autoreleasepool {
-        // 1. Initialize Metal device & compile MSL shaders at runtime (no Xcode needed)
-        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
-        if (!device) return fail("No Metal GPU device available");
-        id<MTLCommandQueue> cmdQueue = [device newCommandQueue];
-
-        NSError* nsErr = nil;
-        NSString* shaderPath = [NSString stringWithUTF8String:params->shader_path];
-        NSString* shaderSrc = [NSString stringWithContentsOfFile:shaderPath
-                                                        encoding:NSUTF8StringEncoding
-                                                           error:&nsErr];
-        if (!shaderSrc) {
-            return fail(std::string("Failed to read Metal shader: ") +
-                        (nsErr ? nsErr.localizedDescription.UTF8String : "unknown"));
-        }
-
-        MTLCompileOptions* compileOpts = [[MTLCompileOptions alloc] init];
-        if (@available(macOS 15.0, *)) {
-            compileOpts.mathMode = MTLMathModeFast;
-        }
-        id<MTLLibrary> lib = [device newLibraryWithSource:shaderSrc options:compileOpts error:&nsErr];
-        if (!lib) {
-            return fail(std::string("Metal shader compile failed: ") +
-                        (nsErr ? nsErr.localizedDescription.UTF8String : "unknown"));
-        }
-
-        auto makePSO = [&](NSString* name) -> id<MTLComputePipelineState> {
-            id<MTLFunction> fn = [lib newFunctionWithName:name];
-            if (!fn) return nil;
-            return [device newComputePipelineStateWithFunction:fn error:&nsErr];
-        };
-
-        id<MTLComputePipelineState> psoExtract = makePSO(@"bgra_tex_to_fp16_rgb");
-        id<MTLComputePipelineState> psoVfi = makePSO(@"vfi_lk_interpolate");
-        id<MTLComputePipelineState> psoFusedPost = makePSO(@"fused_resize_itm_log_yuv10");
-        if (!psoExtract || !psoVfi || !psoFusedPost) {
-            return fail("Failed to create Metal compute pipeline states");
-        }
+        std::string err;
+        if (!g_metal.ensure(params->shader_path, err)) return fail(err);
+        id<MTLDevice> device = g_metal.device;
+        id<MTLCommandQueue> cmdQueue = g_metal.queue;
 
         CVMetalTextureCacheRef texCache = nullptr;
         if (CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &texCache) != kCVReturnSuccess) {
             return fail("CVMetalTextureCacheCreate failed");
         }
 
-        // 2. Load MLX Real-ESRGAN weights (if requested & available)
-        SRVGGNetCompact vsrNet;
         bool useEsrgan = false;
         if (params->use_realesrgan && params->weights_path && params->weights_path[0] != '\0') {
-            useEsrgan = vsrNet.load(params->weights_path);
+            useEsrgan = g_vsr.load(params->weights_path);
         }
         std::snprintf(out_result->vsr_used, sizeof(out_result->vsr_used), "%s",
-                      useEsrgan ? "realesrgan-x4-mlx-cpp (compiled+batched)" : "metal-catmull-rom-detail");
+                      useEsrgan ? g_vsr.display_name.c_str() : "metal-catmull-rom-detail");
 
-        // 3. Open input asset with AVAssetReader (VideoToolbox hardware decode + native audio passthrough)
         NSURL* inUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:params->input_path]];
         AVURLAsset* asset = [AVURLAsset URLAssetWithURL:inUrl options:nil];
 
         NSArray<AVAssetTrack*>* videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-        if (videoTracks.count == 0) {
-            CFRelease(texCache);
-            return fail("No video track found in input file");
-        }
+        if (videoTracks.count == 0) { CFRelease(texCache); return fail("No video track found in input file"); }
         AVAssetTrack* videoTrack = videoTracks.firstObject;
         NSArray<AVAssetTrack*>* audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
         AVAssetTrack* audioTrack = audioTracks.count > 0 ? audioTracks.firstObject : nil;
 
         CGSize natSize = videoTrack.naturalSize;
-        CGAffineTransform prefTx = videoTrack.preferredTransform;
-        CGRect transformed = CGRectApplyAffineTransform(CGRectMake(0, 0, natSize.width, natSize.height), prefTx);
+        CGRect transformed = CGRectApplyAffineTransform(CGRectMake(0, 0, natSize.width, natSize.height), videoTrack.preferredTransform);
         uint32_t srcW = uint32_t(std::round(std::fabs(transformed.size.width)));
         uint32_t srcH = uint32_t(std::round(std::fabs(transformed.size.height)));
-        if (srcW == 0 || srcH == 0) {
-            srcW = uint32_t(natSize.width);
-            srcH = uint32_t(natSize.height);
-        }
+        if (srcW == 0 || srcH == 0) { srcW = uint32_t(natSize.width); srcH = uint32_t(natSize.height); }
         double srcFps = videoTrack.nominalFrameRate > 0 ? double(videoTrack.nominalFrameRate) : 30.0;
         double durationSec = CMTimeGetSeconds(asset.duration);
         double targetFps = (params->target_fps > 0.5) ? std::clamp(params->target_fps, 1.0, 240.0) : srcFps;
@@ -493,66 +884,72 @@ extern "C" int32_t cine_native_enhance(
         std::snprintf(out_result->vfi_used, sizeof(out_result->vfi_used), "%s",
                       needVfi ? "metal-lk-flow (arbitrary-fps zero-copy)" : "passthrough (source fps)");
 
+        NSError* nsErr = nil;
         AVAssetReader* reader = [AVAssetReader assetReaderWithAsset:asset error:&nsErr];
-        if (!reader) {
-            CFRelease(texCache);
-            return fail(std::string("AVAssetReader init failed: ") + nsErr.localizedDescription.UTF8String);
-        }
+        if (!reader) { CFRelease(texCache); return fail(std::string("AVAssetReader init failed: ") + nsErr.localizedDescription.UTF8String); }
 
-        // Request IOSurface-backed BGRA8 CVPixelBuffer for zero-copy Metal Texture binding
         NSDictionary* decSettings = @{
             (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
             (id)kCVPixelBufferMetalCompatibilityKey: @YES,
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
         };
-        AVAssetReaderTrackOutput* videoOut =
-            [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:videoTrack outputSettings:decSettings];
+        AVAssetReaderTrackOutput* videoOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:videoTrack outputSettings:decSettings];
         videoOut.alwaysCopiesSampleData = NO;
         [reader addOutput:videoOut];
 
         AVAssetReaderTrackOutput* audioOut = nil;
         if (audioTrack) {
-            // nil settings = compressed passthrough (zero re-encoding!)
             audioOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:audioTrack outputSettings:nil];
             audioOut.alwaysCopiesSampleData = NO;
             [reader addOutput:audioOut];
         }
 
-        // 4. Configure AVAssetWriter (Zero-Copy VideoToolbox 10-bit HEVC Main10 / ProRes + NCLC Color Tags)
         NSURL* outUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:params->output_path]];
         [[NSFileManager defaultManager] removeItemAtURL:outUrl error:nil];
 
-        AVAssetWriter* writer = [AVAssetWriter assetWriterWithURL:outUrl
-                                                         fileType:AVFileTypeQuickTimeMovie
-                                                            error:&nsErr];
-        if (!writer) {
-            CFRelease(texCache);
-            return fail(std::string("AVAssetWriter init failed: ") + nsErr.localizedDescription.UTF8String);
-        }
+        AVAssetWriter* writer = [AVAssetWriter assetWriterWithURL:outUrl fileType:AVFileTypeQuickTimeMovie error:&nsErr];
+        if (!writer) { CFRelease(texCache); return fail(std::string("AVAssetWriter init failed: ") + nsErr.localizedDescription.UTF8String); }
 
-        bool isWide = (params->color_space != 3);
-        NSDictionary* colorProps = isWide
-            ? @{
+        // Exact NCLC Color Metadata for True HDR10 PQ / HLG / Apple Log / DWG / Rec.709
+        NSDictionary* colorProps = nil;
+        if (params->color_space == 0) {
+            // TRUE HDR10 (Rec.2020 + SMPTE ST.2084 PQ — triggers real XDR HDR brightness on macOS!)
+            colorProps = @{
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_SMPTE_ST_2084_PQ,
+            };
+        } else if (params->color_space == 1) {
+            // TRUE HDR HLG (Rec.2020 + BT.2100 HLG)
+            colorProps = @{
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
+            };
+        } else if (params->color_space == 2 || params->color_space == 3) {
+            // Apple Log / DaVinci Wide Gamut
+            colorProps = @{
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_Linear,
-              }
-            : @{
+            };
+        } else {
+            colorProps = @{
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-              };
+            };
+        }
 
         NSMutableDictionary* writerSettings = [NSMutableDictionary dictionary];
         writerSettings[AVVideoWidthKey] = @(params->target_width);
         writerSettings[AVVideoHeightKey] = @(params->target_height);
         writerSettings[AVVideoColorPropertiesKey] = colorProps;
 
-        OSType outPixFmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange; // p010le (10-bit 4:2:0)
+        OSType outPixFmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
         uint32_t chromaSubY = 2;
 
         if (params->codec == 0) {
-            // Ultra-compact 10-bit Hardware HEVC Main10
             writerSettings[AVVideoCodecKey] = AVVideoCodecTypeHEVC;
             double qNorm = std::clamp(double(params->quality) / 100.0, 0.05, 1.0);
             writerSettings[AVVideoCompressionPropertiesKey] = @{
@@ -563,18 +960,16 @@ extern "C" int32_t cine_native_enhance(
             };
         } else if (params->codec == 1) {
             writerSettings[AVVideoCodecKey] = AVVideoCodecTypeAppleProRes422LT;
-            outPixFmt = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange; // p210le (10-bit 4:2:2)
+            outPixFmt = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
             chromaSubY = 1;
         } else {
             writerSettings[AVVideoCodecKey] = AVVideoCodecTypeAppleProRes422HQ;
-            outPixFmt = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange; // p210le (10-bit 4:2:2)
+            outPixFmt = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
             chromaSubY = 1;
         }
 
-        AVAssetWriterInput* videoIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo
-                                                                         outputSettings:writerSettings];
+        AVAssetWriterInput* videoIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:writerSettings];
         videoIn.expectsMediaDataInRealTime = NO;
-
         NSDictionary* pbAttrs = @{
             (id)kCVPixelBufferPixelFormatTypeKey: @(outPixFmt),
             (id)kCVPixelBufferWidthKey: @(params->target_width),
@@ -590,34 +985,24 @@ extern "C" int32_t cine_native_enhance(
         AVAssetWriterInput* audioIn = nil;
         if (audioTrack) {
             CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)audioTrack.formatDescriptions.firstObject;
-            audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio
-                                                         outputSettings:nil
-                                                       sourceFormatHint:fmt];
+            audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:nil sourceFormatHint:fmt];
             audioIn.expectsMediaDataInRealTime = NO;
             [writer addInput:audioIn];
         }
 
-        if (![reader startReading]) {
-            CFRelease(texCache);
-            return fail(std::string("AVAssetReader startReading failed: ") +
-                        (reader.error ? reader.error.localizedDescription.UTF8String : "unknown"));
-        }
-        if (![writer startWriting]) {
-            CFRelease(texCache);
-            return fail(std::string("AVAssetWriter startWriting failed: ") +
-                        (writer.error ? writer.error.localizedDescription.UTF8String : "unknown"));
-        }
+        if (![reader startReading]) { CFRelease(texCache); return fail("AVAssetReader startReading failed"); }
+        if (![writer startWriting]) { CFRelease(texCache); return fail("AVAssetWriter startWriting failed"); }
         [writer startSessionAtSourceTime:kCMTimeZero];
 
-        // 5. Async 3-Stage Zero-Copy Pipeline
-        //    Stage A (Decode + Metal Extract + Metal VFI Thread) -> Bounded Batch Queue (2 slots)
-        //    Stage B (MLX Compiled Batched VSR + Fused Metal ITM/Log/P010 -> VideoToolbox IOSurface)
-        uint32_t batchSize = std::clamp(params->batch_size, 1u, 8u);
+        // Cap batch size to 1 for heavy 23-block RRDBNet to keep VRAM smooth
+        uint32_t batchSize = (useEsrgan && g_vsr.kind == UnifiedMlxVSR::Kind::RRDBNet && g_vsr.num_blocks >= 12)
+            ? 1u
+            : std::clamp(params->batch_size, 1u, 8u);
+
         size_t frameElems = size_t(srcW) * size_t(srcH) * 3;
         size_t frameBytes = frameElems * sizeof(__fp16);
         size_t batchBytes = frameBytes * batchSize;
 
-        // Pre-allocate recycled unified-memory MTLBuffers (zero malloc churn during video processing!)
         std::vector<id<MTLBuffer>> freePool;
         for (int i = 0; i < 3; ++i) {
             freePool.push_back([device newBufferWithLength:batchBytes options:MTLResourceStorageModeShared]);
@@ -631,20 +1016,17 @@ extern "C" int32_t cine_native_enhance(
         std::string threadError;
         std::atomic<uint32_t> framesInCount{0};
 
-        // Audio passthrough thread (zero re-encoding, parallel to video)
         std::thread audioThread;
         if (audioOut && audioIn) {
             audioThread = std::thread([&]() {
                 @autoreleasepool {
-                    while (!hasError.load()) {
+                    while (!hasError.load() && !g_cancel_requested.load()) {
                         CMSampleBufferRef sbuf = [audioOut copyNextSampleBuffer];
                         if (!sbuf) break;
-                        while (!audioIn.readyForMoreMediaData && !hasError.load()) {
+                        while (!audioIn.readyForMoreMediaData && !hasError.load() && !g_cancel_requested.load()) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         }
-                        if (!hasError.load()) {
-                            [audioIn appendSampleBuffer:sbuf];
-                        }
+                        if (!hasError.load() && !g_cancel_requested.load()) [audioIn appendSampleBuffer:sbuf];
                         CFRelease(sbuf);
                     }
                     [audioIn markAsFinished];
@@ -652,7 +1034,6 @@ extern "C" int32_t cine_native_enhance(
             });
         }
 
-        // Decode + Metal Extract + Metal VFI Producer Thread
         std::thread decodeThread([&]() {
             @autoreleasepool {
                 id<MTLBuffer> prevFrameBuf = [device newBufferWithLength:frameBytes options:MTLResourceStorageModeShared];
@@ -665,8 +1046,8 @@ extern "C" int32_t cine_native_enhance(
 
                 auto acquireBatchBuf = [&]() -> id<MTLBuffer> {
                     std::unique_lock<std::mutex> lk(qMtx);
-                    qCv.wait(lk, [&]() { return !freePool.empty() || hasError.load(); });
-                    if (hasError.load()) return nil;
+                    qCv.wait(lk, [&]() { return !freePool.empty() || hasError.load() || g_cancel_requested.load(); });
+                    if (hasError.load() || g_cancel_requested.load()) return nil;
                     id<MTLBuffer> b = freePool.back();
                     freePool.pop_back();
                     return b;
@@ -677,47 +1058,31 @@ extern "C" int32_t cine_native_enhance(
 
                 auto flushBatch = [&]() {
                     if (curBatch.count == 0) return;
-                    {
-                        std::lock_guard<std::mutex> lk(qMtx);
-                        readyQueue.push_back(std::move(curBatch));
-                    }
+                    { std::lock_guard<std::mutex> lk(qMtx); readyQueue.push_back(std::move(curBatch)); }
                     qCv.notify_all();
                     curBatch = WorkBatch{};
                     curBatch.inBuf = acquireBatchBuf();
                 };
 
                 auto pushFrameToBatch = [&](id<MTLBuffer> srcSingleBuf, CMTime pts, bool cut) {
-                    if (!curBatch.inBuf || hasError.load()) return;
+                    if (!curBatch.inBuf || hasError.load() || g_cancel_requested.load()) return;
                     const __fp16* ptr = static_cast<const __fp16*>(srcSingleBuf.contents);
                     float curHi = estimate_highlight_anchor_fp16(ptr, srcW, srcH);
-                    if (cut || !emaInit) {
-                        emaHi = curHi;
-                        emaInit = true;
-                    } else {
-                        emaHi = 0.85f * emaHi + 0.15f * curHi;
-                    }
-                    // Copy single FP16 frame into batch slot (unified memory memcpy, <0.15ms @ 480p)
-                    std::memcpy(
-                        static_cast<char*>(curBatch.inBuf.contents) + curBatch.count * frameBytes,
-                        srcSingleBuf.contents,
-                        frameBytes
-                    );
+                    emaHi = (cut || !emaInit) ? curHi : (0.85f * emaHi + 0.15f * curHi);
+                    emaInit = true;
+                    std::memcpy(static_cast<char*>(curBatch.inBuf.contents) + curBatch.count * frameBytes,
+                                srcSingleBuf.contents, frameBytes);
                     curBatch.pts.push_back(pts);
                     curBatch.ema_hi.push_back(emaHi);
                     curBatch.frame_idx.push_back(globalOutIdx++);
                     curBatch.count++;
-                    if (curBatch.count >= batchSize) {
-                        flushBatch();
-                    }
+                    if (curBatch.count >= batchSize) flushBatch();
                 };
 
-                id<MTLBuffer> vfiTempBuf = needVfi
-                    ? [device newBufferWithLength:frameBytes options:MTLResourceStorageModeShared]
-                    : nil;
-
+                id<MTLBuffer> vfiTempBuf = needVfi ? [device newBufferWithLength:frameBytes options:MTLResourceStorageModeShared] : nil;
                 double nextOutTime = 0.0;
                 double outDt = 1.0 / targetFps;
-                bool outTimeInitialized = false;
+                bool outTimeInit = false;
 
                 while (!hasError.load() && !g_cancel_requested.load()) {
                     while (g_pause_requested.load() && !g_cancel_requested.load() && !hasError.load()) {
@@ -729,29 +1094,20 @@ extern "C" int32_t cine_native_enhance(
                     if (!sample) break;
                     CVImageBufferRef imgBuf = CMSampleBufferGetImageBuffer(sample);
                     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
-                    if (!imgBuf) {
-                        CFRelease(sample);
-                        continue;
-                    }
+                    if (!imgBuf) { CFRelease(sample); continue; }
 
-                    // Zero-copy CVPixelBuffer (IOSurface) -> MTLTexture
                     CVMetalTextureRef cvTex = nullptr;
-                    CVReturn cvRet = CVMetalTextureCacheCreateTextureFromImage(
-                        kCFAllocatorDefault, texCache, imgBuf, nullptr,
-                        MTLPixelFormatBGRA8Unorm, srcW, srcH, 0, &cvTex
-                    );
-                    if (cvRet != kCVReturnSuccess || !cvTex) {
+                    if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, texCache, imgBuf, nullptr,
+                            MTLPixelFormatBGRA8Unorm, srcW, srcH, 0, &cvTex) != kCVReturnSuccess || !cvTex) {
                         CFRelease(sample);
                         hasError = true;
                         threadError = "CVMetalTextureCacheCreateTextureFromImage failed on decode";
                         break;
                     }
                     id<MTLTexture> inTex = CVMetalTextureGetTexture(cvTex);
-
-                    // Metal Kernel 1: IOSurface BGRA8 -> Shared FP16 RGB Buffer
                     id<MTLCommandBuffer> cb = [cmdQueue commandBuffer];
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                    [enc setComputePipelineState:psoExtract];
+                    [enc setComputePipelineState:g_metal.psoExtract];
                     [enc setTexture:inTex atIndex:0];
                     [enc setBuffer:curFrameBuf offset:0 atIndex:0];
                     ExtractParams ep{srcW, srcH, 0};
@@ -762,17 +1118,13 @@ extern "C" int32_t cine_native_enhance(
                     [enc endEncoding];
                     [cb commit];
                     [cb waitUntilCompleted];
-
                     CFRelease(cvTex);
                     CFRelease(sample);
                     framesInCount.fetch_add(1);
 
                     double tCur = CMTimeGetSeconds(pts);
                     if (!hasPrev) {
-                        if (!outTimeInitialized) {
-                            nextOutTime = tCur;
-                            outTimeInitialized = true;
-                        }
+                        if (!outTimeInit) { nextOutTime = tCur; outTimeInit = true; }
                         if (!needVfi) {
                             pushFrameToBatch(curFrameBuf, pts, true);
                         } else {
@@ -785,33 +1137,24 @@ extern "C" int32_t cine_native_enhance(
                     } else {
                         bool cut = detect_scene_cut_fp16(
                             static_cast<const __fp16*>(prevFrameBuf.contents),
-                            static_cast<const __fp16*>(curFrameBuf.contents),
-                            srcW, srcH
-                        );
-
+                            static_cast<const __fp16*>(curFrameBuf.contents), srcW, srcH);
                         if (!needVfi) {
                             pushFrameToBatch(curFrameBuf, pts, cut);
                         } else {
                             double tPrev = CMTimeGetSeconds(prevPts);
                             double span = (tCur > tPrev + 1e-6) ? (tCur - tPrev) : (1.0 / srcFps);
-                            bool firstCutEmitted = false;
-
+                            bool firstCut = false;
                             while (nextOutTime <= tCur + 1e-4 && !g_cancel_requested.load() && !hasError.load()) {
                                 float alpha = float(std::clamp((nextOutTime - tPrev) / span, 0.0, 1.0));
                                 CMTime outPts = CMTimeMakeWithSeconds(nextOutTime, 60000);
-                                bool isCutFrame = cut && !firstCutEmitted;
-
-                                if (alpha <= 0.02f) {
-                                    pushFrameToBatch(prevFrameBuf, outPts, isCutFrame);
-                                } else if (alpha >= 0.98f) {
-                                    pushFrameToBatch(curFrameBuf, outPts, isCutFrame);
-                                } else if (cut) {
-                                    pushFrameToBatch(alpha < 0.5f ? prevFrameBuf : curFrameBuf, outPts, isCutFrame);
-                                } else {
-                                    // Metal Kernel 2: GPU Arbitrary-Timestep Optical Flow VFI
+                                bool isCut = cut && !firstCut;
+                                if (alpha <= 0.02f) pushFrameToBatch(prevFrameBuf, outPts, isCut);
+                                else if (alpha >= 0.98f) pushFrameToBatch(curFrameBuf, outPts, isCut);
+                                else if (cut) pushFrameToBatch(alpha < 0.5f ? prevFrameBuf : curFrameBuf, outPts, isCut);
+                                else {
                                     id<MTLCommandBuffer> vcb = [cmdQueue commandBuffer];
                                     id<MTLComputeCommandEncoder> venc = [vcb computeCommandEncoder];
-                                    [venc setComputePipelineState:psoVfi];
+                                    [venc setComputePipelineState:g_metal.psoVfi];
                                     [venc setBuffer:prevFrameBuf offset:0 atIndex:0];
                                     [venc setBuffer:curFrameBuf offset:0 atIndex:1];
                                     [venc setBuffer:vfiTempBuf offset:0 atIndex:2];
@@ -823,74 +1166,56 @@ extern "C" int32_t cine_native_enhance(
                                     [vcb waitUntilCompleted];
                                     pushFrameToBatch(vfiTempBuf, outPts, false);
                                 }
-                                if (isCutFrame) firstCutEmitted = true;
+                                if (isCut) firstCut = true;
                                 nextOutTime += outDt;
                             }
                         }
-
                         std::swap(prevFrameBuf, curFrameBuf);
                         prevPts = pts;
                     }
                 }
 
-                // Trailing pad frames to match exact asset duration when needVfi
                 if (hasPrev && needVfi && !hasError.load() && !g_cancel_requested.load()) {
                     while (nextOutTime < durationSec - 0.5 * outDt && !g_cancel_requested.load()) {
                         pushFrameToBatch(prevFrameBuf, CMTimeMakeWithSeconds(nextOutTime, 60000), false);
                         nextOutTime += outDt;
                     }
                 }
-
                 flushBatch();
-                if (curBatch.inBuf) {
-                    std::lock_guard<std::mutex> lk(qMtx);
-                    freePool.push_back(curBatch.inBuf);
-                }
-                {
-                    std::lock_guard<std::mutex> lk(qMtx);
-                    decodeDone = true;
-                }
+                if (curBatch.inBuf) { std::lock_guard<std::mutex> lk(qMtx); freePool.push_back(curBatch.inBuf); }
+                { std::lock_guard<std::mutex> lk(qMtx); decodeDone = true; }
                 qCv.notify_all();
             }
         });
 
-        // 6. Consumer (Main GPU Thread): Batched MLX VSR + Zero-Copy Fused Metal ITM/Log/P010 -> VideoToolbox
         uint32_t framesOutCount = 0;
         double peakMlxMb = 0.0;
         auto lastReport = std::chrono::steady_clock::now();
-
-        // Reusable staging buffer only used if an MLX buffer isn't page-aligned for NoCopy
         id<MTLBuffer> fallbackPostBuf = nil;
+        id<MTLBuffer> illumBuf = nil;
 
-        while (!hasError.load()) {
+        while (!hasError.load() && !g_cancel_requested.load()) {
             WorkBatch batch;
             {
                 std::unique_lock<std::mutex> lk(qMtx);
-                qCv.wait(lk, [&]() { return !readyQueue.empty() || decodeDone || hasError.load(); });
+                qCv.wait(lk, [&]() { return !readyQueue.empty() || decodeDone || hasError.load() || g_cancel_requested.load(); });
                 if (readyQueue.empty()) {
-                    if (decodeDone || hasError.load()) break;
+                    if (decodeDone || hasError.load() || g_cancel_requested.load()) break;
                     continue;
                 }
                 batch = std::move(readyQueue.front());
                 readyQueue.pop_front();
             }
 
-            uint32_t vsrW = srcW;
-            uint32_t vsrH = srcH;
+            uint32_t vsrW = srcW, vsrH = srcH;
             id<MTLBuffer> postSrcBuf = batch.inBuf;
             std::unique_ptr<mx::array> mlxHold;
             float fastDetail = 0.0f;
 
             if (useEsrgan) {
-                // Zero-copy wrap Shared MTLBuffer into MLX array [B, H, W, 3] FP16!
                 id<MTLBuffer> keepRef = batch.inBuf;
-                mx::array inArr(
-                    keepRef.contents,
-                    {int(batch.count), int(srcH), int(srcW), 3},
-                    mx::float16,
-                    [](void*) {} // Lifetime managed by keepRef in this scope
-                );
-                mx::array srOut = vsrNet.forward_batch(inArr, int(params->tile_size));
+                mx::array inArr(keepRef.contents, {int(batch.count), int(srcH), int(srcW), 3}, mx::float16, [](void*) {});
+                mx::array srOut = g_vsr.forward_batch(inArr, int(params->tile_size));
                 mx::eval(srOut);
 
                 double curMb = double(mx::get_active_memory()) / (1024.0 * 1024.0);
@@ -904,15 +1229,11 @@ extern "C" int32_t cine_native_enhance(
                 void* rawPtr = mlxHold->data<void>();
                 size_t totalBytes = mlxHold->nbytes();
                 if ((reinterpret_cast<uintptr_t>(rawPtr) % 4096) == 0 && (totalBytes % 4096) == 0) {
-                    // 100% Zero-Copy wrap MLX Unified Memory directly as MTLBuffer!
-                    postSrcBuf = [device newBufferWithBytesNoCopy:rawPtr
-                                                           length:totalBytes
-                                                          options:MTLResourceStorageModeShared
-                                                      deallocator:nil];
+                    postSrcBuf = [device newBufferWithBytesNoCopy:rawPtr length:totalBytes
+                                                          options:MTLResourceStorageModeShared deallocator:nil];
                 } else {
                     if (!fallbackPostBuf || fallbackPostBuf.length < totalBytes) {
-                        fallbackPostBuf = [device newBufferWithLength:totalBytes
-                                                              options:MTLResourceStorageModeShared];
+                        fallbackPostBuf = [device newBufferWithLength:totalBytes options:MTLResourceStorageModeShared];
                     }
                     std::memcpy(fallbackPostBuf.contents, rawPtr, totalBytes);
                     postSrcBuf = fallbackPostBuf;
@@ -922,59 +1243,57 @@ extern "C" int32_t cine_native_enhance(
                 fastDetail = float(std::min(0.55, 0.22 * std::log2(ratio + 1.0)));
             }
 
-            // Dispatch Fused Metal Kernel (Resize + Deband + ITM + Log + Grain + Dither + P010/P210)
-            // directly into AVAssetWriterInputPixelBufferAdaptor's recycled IOSurface CVPixelBuffer!
+            uint32_t illumW = std::max(16u, vsrW / 8u);
+            uint32_t illumH = std::max(16u, vsrH / 8u);
+            size_t illumBytes = size_t(illumW) * size_t(illumH) * sizeof(float);
+            if (!illumBuf || illumBuf.length < illumBytes) {
+                illumBuf = [device newBufferWithLength:illumBytes options:MTLResourceStorageModeShared];
+            }
+
             size_t vsrFrameElems = size_t(vsrW) * size_t(vsrH) * 3;
             uint32_t uvW = params->target_width / 2;
             uint32_t uvH = params->target_height / chromaSubY;
             MTLSize tg = MTLSizeMake(16, 16, 1);
-            MTLSize grid = MTLSizeMake((uvW + 15) / 16, (uvH + 15) / 16, 1);
+            MTLSize illumGrid = MTLSizeMake((illumW + 15) / 16, (illumH + 15) / 16, 1);
+            MTLSize postGrid = MTLSizeMake((uvW + 15) / 16, (uvH + 15) / 16, 1);
 
             for (uint32_t b = 0; b < batch.count; ++b) {
-                while (!videoIn.readyForMoreMediaData && !hasError.load()) {
+                if (g_cancel_requested.load() || hasError.load()) break;
+                while (!videoIn.readyForMoreMediaData && !hasError.load() && !g_cancel_requested.load()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
-                if (hasError.load()) break;
+                if (hasError.load() || g_cancel_requested.load()) break;
 
                 CVPixelBufferRef outPb = nullptr;
-                CVReturn poolRet = CVPixelBufferPoolCreatePixelBuffer(
-                    kCFAllocatorDefault, adaptor.pixelBufferPool, &outPb
-                );
-                if (poolRet != kCVReturnSuccess || !outPb) {
-                    hasError = true;
-                    threadError = "CVPixelBufferPoolCreatePixelBuffer failed";
-                    break;
+                if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &outPb) != kCVReturnSuccess || !outPb) {
+                    hasError = true; threadError = "CVPixelBufferPoolCreatePixelBuffer failed"; break;
                 }
 
-                // Zero-copy bind both Y (r16Unorm) and UV (rg16Unorm) planes of the output IOSurface!
-                CVMetalTextureRef cvYTex = nullptr;
-                CVMetalTextureRef cvUvTex = nullptr;
+                CVMetalTextureRef cvYTex = nullptr, cvUvTex = nullptr;
                 CVReturn rY = CVMetalTextureCacheCreateTextureFromImage(
                     kCFAllocatorDefault, texCache, outPb, nullptr,
-                    MTLPixelFormatR16Unorm, params->target_width, params->target_height, 0, &cvYTex
-                );
+                    MTLPixelFormatR16Unorm, params->target_width, params->target_height, 0, &cvYTex);
                 CVReturn rUV = CVMetalTextureCacheCreateTextureFromImage(
                     kCFAllocatorDefault, texCache, outPb, nullptr,
-                    MTLPixelFormatRG16Unorm, uvW, uvH, 1, &cvUvTex
-                );
+                    MTLPixelFormatRG16Unorm, uvW, uvH, 1, &cvUvTex);
                 if (rY != kCVReturnSuccess || rUV != kCVReturnSuccess || !cvYTex || !cvUvTex) {
                     if (cvYTex) CFRelease(cvYTex);
                     if (cvUvTex) CFRelease(cvUvTex);
                     CVPixelBufferRelease(outPb);
-                    hasError = true;
-                    threadError = "CVMetalTextureCacheCreateTextureFromImage failed on output P010/P210 planes";
-                    break;
+                    hasError = true; threadError = "Output Metal texture bind failed"; break;
                 }
 
                 id<MTLTexture> yTex = CVMetalTextureGetTexture(cvYTex);
                 id<MTLTexture> uvTex = CVMetalTextureGetTexture(cvUvTex);
 
+                uint32_t offsetElems = uint32_t(size_t(b) * vsrFrameElems);
+                IllumParams ip{vsrW, vsrH, illumW, illumH, offsetElems};
+
                 FusedPostParams fp{};
-                fp.src_w = vsrW;
-                fp.src_h = vsrH;
-                fp.dst_w = params->target_width;
-                fp.dst_h = params->target_height;
-                fp.batch_offset_elems = uint32_t(size_t(b) * vsrFrameElems);
+                fp.src_w = vsrW; fp.src_h = vsrH;
+                fp.dst_w = params->target_width; fp.dst_h = params->target_height;
+                fp.illum_w = illumW; fp.illum_h = illumH;
+                fp.batch_offset_elems = offsetElems;
                 fp.color_space = params->color_space;
                 fp.itm_strength = params->itm_strength;
                 fp.ema_hi = batch.ema_hi[b];
@@ -982,23 +1301,33 @@ extern "C" int32_t cine_native_enhance(
                 fp.fast_detail = fastDetail;
                 fp.frame_seed = batch.frame_idx[b];
                 fp.chroma_sub_y = chromaSubY;
+                fp.view_mode = 0;
 
+                // 2-Pass Fused GPU Command Buffer: Pass 1 Spatial Illumination Map -> Pass 2 HDR/Log/P010!
                 id<MTLCommandBuffer> pcb = [cmdQueue commandBuffer];
-                id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
-                [penc setComputePipelineState:psoFusedPost];
-                [penc setBuffer:postSrcBuf offset:0 atIndex:0];
-                [penc setBytes:&fp length:sizeof(fp) atIndex:1];
-                [penc setTexture:yTex atIndex:0];
-                [penc setTexture:uvTex atIndex:1];
-                [penc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-                [penc endEncoding];
+                {
+                    id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
+                    [penc setComputePipelineState:g_metal.psoIllum];
+                    [penc setBuffer:postSrcBuf offset:0 atIndex:0];
+                    [penc setBuffer:illumBuf offset:0 atIndex:1];
+                    [penc setBytes:&ip length:sizeof(ip) atIndex:2];
+                    [penc dispatchThreadgroups:illumGrid threadsPerThreadgroup:tg];
+
+                    [penc setComputePipelineState:g_metal.psoFusedExport];
+                    [penc setBuffer:postSrcBuf offset:0 atIndex:0];
+                    [penc setBuffer:illumBuf offset:0 atIndex:1];
+                    [penc setBytes:&fp length:sizeof(fp) atIndex:2];
+                    [penc setTexture:yTex atIndex:0];
+                    [penc setTexture:uvTex atIndex:1];
+                    [penc dispatchThreadgroups:postGrid threadsPerThreadgroup:tg];
+                    [penc endEncoding];
+                }
                 [pcb commit];
                 [pcb waitUntilCompleted];
 
                 CFRelease(cvYTex);
                 CFRelease(cvUvTex);
 
-                // Hand IOSurface-backed 10-bit CVPixelBuffer directly to VideoToolbox hardware encoder!
                 BOOL ok = [adaptor appendPixelBuffer:outPb withPresentationTime:batch.pts[b]];
                 CVPixelBufferRelease(outPb);
                 if (!ok) {
@@ -1014,8 +1343,7 @@ extern "C" int32_t cine_native_enhance(
                 double elapsedNow = std::max(std::chrono::duration<double>(now - t0).count(), 1e-4);
                 double curFpsVal = double(framesOutCount) / elapsedNow;
                 g_current_fps.store(curFpsVal);
-                double sinceReport = std::chrono::duration<double>(now - lastReport).count();
-                if (progress_cb && (sinceReport >= 0.12 || framesOutCount == 1)) {
+                if (progress_cb && (std::chrono::duration<double>(now - lastReport).count() >= 0.12 || framesOutCount == 1)) {
                     double activeMb = double(mx::get_active_memory()) / (1024.0 * 1024.0);
                     progress_cb(framesOutCount, expectedOutFrames, curFpsVal, activeMb, user_data);
                     lastReport = now;
@@ -1023,13 +1351,8 @@ extern "C" int32_t cine_native_enhance(
             }
 
             mlxHold.reset();
-            // Return input MTLBuffer to free pool for Decode thread
-            {
-                std::lock_guard<std::mutex> lk(qMtx);
-                freePool.push_back(batch.inBuf);
-            }
+            { std::lock_guard<std::mutex> lk(qMtx); freePool.push_back(batch.inBuf); }
             qCv.notify_all();
-            if (g_cancel_requested.load()) break;
         }
 
         if (decodeThread.joinable()) decodeThread.join();
@@ -1042,9 +1365,7 @@ extern "C" int32_t cine_native_enhance(
         } else {
             [videoIn markAsFinished];
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            [writer finishWritingWithCompletionHandler:^{
-                dispatch_semaphore_signal(sem);
-            }];
+            [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(sem); }];
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
         }
 
@@ -1055,14 +1376,8 @@ extern "C" int32_t cine_native_enhance(
         g_pause_requested.store(false);
         g_current_fps.store(0.0);
 
-        if (wasCancelled) {
-            out_result->cancelled = 1;
-            out_result->frames_out = framesOutCount;
-            return 0;
-        }
-        if (hasError.load()) {
-            return fail(threadError);
-        }
+        if (wasCancelled) { out_result->cancelled = 1; out_result->frames_out = framesOutCount; return 0; }
+        if (hasError.load()) return fail(threadError);
         if (writer.status != AVAssetWriterStatusCompleted) {
             return fail(std::string("AVAssetWriter did not complete: ") +
                         (writer.error ? writer.error.localizedDescription.UTF8String : "unknown"));
@@ -1076,6 +1391,5 @@ extern "C" int32_t cine_native_enhance(
         out_result->avg_fps = double(framesOutCount) / elapsed;
         out_result->peak_mlx_mem_mb = peakMlxMb;
     }
-
     return 0;
 }

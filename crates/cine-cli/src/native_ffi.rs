@@ -147,11 +147,12 @@ pub fn run_native_enhance(opts: &EnhanceOptions, batch_size: u32) -> Result<()> 
     let target_fps = meta.fps * opts.fps_mult as f64;
 
     let color_id = match opts.color_space.to_lowercase().as_str() {
-        "apple-log" => 0,
-        "davinci-wg" => 1,
-        "acescct" => 2,
-        "rec709" => 3,
-        other => bail!("Unsupported color space: {other}"),
+        "hdr10" | "hdr10-pq" | "pq" => 0,
+        "hlg" | "hdr-hlg" => 1,
+        "apple-log" => 2,
+        "davinci-wg" | "dwg" => 3,
+        "rec709" => 4,
+        other => bail!("Unsupported color space: {other} (use hdr10-pq, hdr-hlg, apple-log, davinci-wg, rec709)"),
     };
 
     let codec_id = match opts.codec.to_lowercase().as_str() {

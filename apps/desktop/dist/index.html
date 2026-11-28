@@ -83,8 +83,12 @@
       <div id="stageContainer" class="stage-container">
         <canvas id="stageCanvas"></canvas>
 
-        <span class="corner-tag corner-left glass-hud">原片</span>
-        <span id="afterCornerTag" class="corner-tag corner-right glass-hud">成片</span>
+        <span class="corner-tag corner-left glass-hud">原片 SDR</span>
+        <span id="aiPreviewBadge" class="corner-tag glass-hud t-mono" style="left:50%;transform:translateX(-50%);font-size:11px;display:inline-flex;align-items:center;gap:6px;pointer-events:auto;">
+          <span id="aiPreviewDot" style="width:6px;height:6px;border-radius:999px;background:var(--success);"></span>
+          <span id="aiPreviewText">AI 真实预览就绪</span>
+        </span>
+        <span id="afterCornerTag" class="corner-tag corner-right glass-hud">成片 · HDR10</span>
 
         <!-- Split Wipe Divider -->
         <div id="wipeLine" class="wipe-line"></div>
@@ -199,25 +203,26 @@
           </div>
         </section>
 
-        <!-- GROUP 3: 色彩 + 高光恢复 + 胶片颗粒 -->
+        <!-- GROUP 3: 色彩与 SDR → HDR + 高光拓展 + 胶片颗粒 -->
         <section class="sec-group">
           <div class="sec-head">
-            <span class="sec-label">色彩空间</span>
+            <span class="sec-label">色彩与 HDR</span>
+            <span id="colorHint" class="t-mono" style="font-size:10.5px;color:var(--muted-foreground);">真 10-bit 1000 nit</span>
           </div>
-          <div id="segColor" class="seg-track seg-cols-4" data-control="color" data-value="apple-log">
+          <div id="segColor" class="seg-track seg-cols-4" data-control="color" data-value="hdr10-pq">
             <div class="seg-thumb"></div>
+            <button class="seg-btn" data-opt="hdr10-pq">HDR10</button>
+            <button class="seg-btn" data-opt="hdr-hlg">HLG</button>
             <button class="seg-btn" data-opt="apple-log">Apple Log</button>
             <button class="seg-btn" data-opt="davinci-wg">DWG</button>
-            <button class="seg-btn" data-opt="acescct">ACEScct</button>
-            <button class="seg-btn" data-opt="rec709">Rec.709</button>
           </div>
 
           <div class="slider-block" style="padding-top:2px;">
             <div class="sec-head">
-              <span>高光恢复</span>
-              <span id="valHighlight" class="t-mono" style="color:var(--muted-foreground);font-size:11px;">75%</span>
+              <span>SDR → HDR 动态拓展</span>
+              <span id="valHighlight" class="t-mono" style="color:var(--muted-foreground);font-size:11px;">80%</span>
             </div>
-            <div id="sliderHighlight" class="apple-slider" data-min="0" data-max="100" data-value="75">
+            <div id="sliderHighlight" class="apple-slider" data-min="0" data-max="100" data-value="80">
               <div class="apple-slider-track"><div class="apple-slider-fill"></div></div>
               <div class="apple-slider-knob"></div>
             </div>

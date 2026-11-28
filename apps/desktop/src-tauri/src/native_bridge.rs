@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter};
 
 #[repr(C)]
@@ -52,6 +54,35 @@ struct CineEnhanceResult {
     error_msg: [c_char; 512],
 }
 
+#[repr(C)]
+struct CinePreviewParams {
+    input_path: *const c_char,
+    weights_path: *const c_char,
+    shader_path: *const c_char,
+    time_sec: f64,
+    preview_max_width: u32,
+    color_space: i32,
+    view_mode: i32,
+    itm_strength: f32,
+    grain: f32,
+    use_realesrgan: i32,
+}
+
+#[repr(C)]
+struct CinePreviewResult {
+    width: u32,
+    height: u32,
+    sr_width: u32,
+    sr_height: u32,
+    elapsed_ms: f64,
+    cache_hit: i32,
+    vsr_used: [c_char; 64],
+    error_msg: [c_char; 512],
+    rgba_before: *mut u8,
+    rgba_after: *mut u8,
+    rgba_bytes: usize,
+}
+
 type CineProgressCb = extern "C" fn(u32, u32, f64, f64, *mut c_void);
 
 unsafe extern "C" {
@@ -65,12 +96,27 @@ unsafe extern "C" {
         user_data: *mut c_void,
         out_result: *mut CineEnhanceResult,
     ) -> i32;
+    fn cine_native_render_preview(
+        params: *const CinePreviewParams,
+        out_result: *mut CinePreviewResult,
+    ) -> i32;
+    fn cine_native_free_preview(res: *mut CinePreviewResult);
 }
 
 pub fn cstr_buf(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+pub fn color_space_to_id(cs: &str) -> i32 {
+    match cs.to_lowercase().as_str() {
+        "hdr10-pq" | "hdr10" | "pq" => 0,
+        "hdr-hlg" | "hlg" => 1,
+        "apple-log" => 2,
+        "davinci-wg" | "dwg" => 3,
+        _ => 4,
+    }
 }
 
 pub fn get_live_gpu_stats() -> CineLiveStatsRaw {
@@ -264,6 +310,152 @@ pub fn resolve_resolution(src_w: u32, src_h: u32, preset: &str) -> (u32, u32) {
     (tw, th)
 }
 
+// Ultra-fast uncompressed top-down 32-bit BGRA BMP writer (~1ms, natively decoded by WebKit!)
+fn write_topdown_bmp(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let pixel_bytes = (width as usize) * (height as usize) * 4;
+    let file_size = (54 + pixel_bytes) as u32;
+    let mut buf = Vec::with_capacity(54 + pixel_bytes);
+    // BITMAPFILEHEADER (14 bytes)
+    buf.extend_from_slice(b"BM");
+    buf.extend_from_slice(&file_size.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes) — negative height = top-down!
+    buf.extend_from_slice(&40u32.to_le_bytes());
+    buf.extend_from_slice(&(width as i32).to_le_bytes());
+    buf.extend_from_slice(&(-(height as i32)).to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&32u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    buf.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&2835i32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    // RGBA -> BGRA
+    for px in rgba.chunks_exact(4) {
+        buf.push(px[2]);
+        buf.push(px[1]);
+        buf.push(px[0]);
+        buf.push(px[3]);
+    }
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(&buf)?;
+    Ok(())
+}
+
+static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PreviewRequest {
+    pub input_path: String,
+    pub time_sec: f64,
+    pub model_id: String,
+    pub weights_path: Option<String>,
+    pub color_space: String,
+    pub view_mode: String, // "raw" | "lut"
+    pub highlight: f32,
+    pub grain: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewResponse {
+    pub before_path: String,
+    pub after_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub sr_width: u32,
+    pub sr_height: u32,
+    pub elapsed_ms: f64,
+    pub cache_hit: bool,
+    pub vsr_used: String,
+    pub seq: u64,
+}
+
+pub fn execute_native_preview(req: PreviewRequest) -> Result<PreviewResponse> {
+    let shader_path = locate_shader_path()?;
+    let c_in = CString::new(req.input_path.as_bytes())?;
+    let c_shader = CString::new(shader_path.to_string_lossy().as_bytes())?;
+    let c_weights = req
+        .weights_path
+        .as_ref()
+        .and_then(|p| CString::new(p.as_bytes()).ok());
+
+    let use_realesrgan = if req.model_id == "metal-fast" {
+        0
+    } else if req.weights_path.as_ref().is_some_and(|p| Path::new(p).exists()) {
+        1
+    } else {
+        0
+    };
+
+    let c_params = CinePreviewParams {
+        input_path: c_in.as_ptr(),
+        weights_path: c_weights
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr()),
+        shader_path: c_shader.as_ptr(),
+        time_sec: req.time_sec.max(0.0),
+        preview_max_width: 1440,
+        color_space: color_space_to_id(&req.color_space),
+        view_mode: if req.view_mode == "raw" { 0 } else { 1 },
+        itm_strength: (req.highlight / 100.0).clamp(0.0, 1.0),
+        grain: (req.grain / 100.0).clamp(0.0, 1.0),
+        use_realesrgan,
+    };
+
+    let mut raw = CinePreviewResult {
+        width: 0,
+        height: 0,
+        sr_width: 0,
+        sr_height: 0,
+        elapsed_ms: 0.0,
+        cache_hit: 0,
+        vsr_used: [0; 64],
+        error_msg: [0; 512],
+        rgba_before: std::ptr::null_mut(),
+        rgba_after: std::ptr::null_mut(),
+        rgba_bytes: 0,
+    };
+
+    let rc = unsafe { cine_native_render_preview(&c_params, &mut raw) };
+    if rc != 0 {
+        let msg = cstr_buf(&raw.error_msg);
+        unsafe { cine_native_free_preview(&mut raw) };
+        bail!("{msg}");
+    }
+
+    let seq = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let slot = seq % 2; // rotate 2 temp files so disk never grows
+    let dir = std::env::temp_dir().join("cine_upscale_preview");
+    std::fs::create_dir_all(&dir)?;
+    let before_p = dir.join(format!("before_{slot}.bmp"));
+    let after_p = dir.join(format!("after_{slot}.bmp"));
+
+    let write_res = unsafe {
+        let b_slice = std::slice::from_raw_parts(raw.rgba_before, raw.rgba_bytes);
+        let a_slice = std::slice::from_raw_parts(raw.rgba_after, raw.rgba_bytes);
+        write_topdown_bmp(&before_p, raw.width, raw.height, b_slice)
+            .and_then(|_| write_topdown_bmp(&after_p, raw.width, raw.height, a_slice))
+    };
+
+    let resp = PreviewResponse {
+        before_path: before_p.to_string_lossy().into_owned(),
+        after_path: after_p.to_string_lossy().into_owned(),
+        width: raw.width,
+        height: raw.height,
+        sr_width: raw.sr_width,
+        sr_height: raw.sr_height,
+        elapsed_ms: raw.elapsed_ms,
+        cache_hit: raw.cache_hit != 0,
+        vsr_used: cstr_buf(&raw.vsr_used),
+        seq,
+    };
+    unsafe { cine_native_free_preview(&mut raw) };
+    write_res?;
+    Ok(resp)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExportRequest {
     pub input_path: String,
@@ -322,11 +514,7 @@ extern "C" fn native_progress_trampoline(
     let total = expected_frames.max(1);
     let pct = ((frames_out as f64 / total as f64) * 100.0).clamp(0.0, 99.5);
     let rem_frames = total.saturating_sub(frames_out) as f64;
-    let eta = if proc_fps > 0.05 {
-        rem_frames / proc_fps
-    } else {
-        0.0
-    };
+    let eta = if proc_fps > 0.05 { rem_frames / proc_fps } else { 0.0 };
     let _ = ctx.app.emit(
         "export-progress",
         ExportProgressEvent {
@@ -373,12 +561,7 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
         }
     }
 
-    let color_id = match req.color_space.as_str() {
-        "apple-log" => 0,
-        "davinci-wg" => 1,
-        "acescct" => 2,
-        _ => 3,
-    };
+    let color_id = color_space_to_id(&req.color_space);
     let codec_id = match req.format.as_str() {
         "hevc" | "hevc-10bit" | "hevc-422" => 0,
         "prores-lt" => 1,
