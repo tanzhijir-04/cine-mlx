@@ -10,8 +10,8 @@
 
 <br />
 
-<a href="https://github.com/tanzhijir-04/cine-mlx/releases/latest/download/Cine-Upscale-v0.3.0-macos-arm64.dmg">
-  <img src="docs/assets/download-macos.svg" width="336" height="64" alt="下载 macOS 安装包 (Apple Silicon)" />
+<a href="https://github.com/tanzhijir-04/cine-mlx/releases/latest">
+  <img src="docs/assets/download-macos.svg" width="292" height="64" alt="下载 macOS 安装包 (Apple Silicon)" />
 </a>
 
 <br />
@@ -19,7 +19,7 @@
 <sub>
   <a href="https://github.com/tanzhijir-04/cine-mlx/releases">查看全部版本与 CLI 工具</a>
   &nbsp;·&nbsp;
-  支持 macOS 14+ (M1 / M2 / M3 / M4)
+  支持 macOS 14+ (Apple Silicon)
   &nbsp;·&nbsp;
   内置 GMNet AI 双权重，免装 Python 开箱即用
   &nbsp;·&nbsp;
