@@ -69,7 +69,7 @@
 
 ---
 
-## 工程取舍与 M1 Pro 实测数据
+## 工程取舍与实测数据
 
 * **为什么 GMNet 用 `bfloat16` 而非 `float16`**：无 BN 的深层残差块在 `float16` 下会超出 65504 溢出成 `NaN`。切换 Apple Silicon MLX 原生 `bfloat16`（与 FP32 同指数范围）后，与 FP32 的 Gain Map 平均误差仅 `0.00026`，显存直接减半。
 * **为什么用 Gain Map 而不是直接像素生成**：Gain Map 与分辨率解耦，既保留原片 100% 锐度（不会产生 AI 涂抹塑料感），又能通过物理乘性关系还原真实线性光，一套权重同时输出精确的 Apple Log、DWG、HDR10 与 HLG。
