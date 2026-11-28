@@ -1,10 +1,8 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter};
 
 #[repr(C)]
@@ -328,42 +326,6 @@ pub fn resolve_resolution(src_w: u32, src_h: u32, preset: &str) -> (u32, u32) {
     (tw, th)
 }
 
-// Ultra-fast uncompressed top-down 32-bit BGRA BMP writer (~1ms, natively decoded by WebKit!)
-fn write_topdown_bmp(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-    let pixel_bytes = (width as usize) * (height as usize) * 4;
-    let file_size = (54 + pixel_bytes) as u32;
-    let mut buf = Vec::with_capacity(54 + pixel_bytes);
-    // BITMAPFILEHEADER (14 bytes)
-    buf.extend_from_slice(b"BM");
-    buf.extend_from_slice(&file_size.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&54u32.to_le_bytes());
-    // BITMAPINFOHEADER (40 bytes) — negative height = top-down!
-    buf.extend_from_slice(&40u32.to_le_bytes());
-    buf.extend_from_slice(&(width as i32).to_le_bytes());
-    buf.extend_from_slice(&(-(height as i32)).to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.extend_from_slice(&32u16.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    buf.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    buf.extend_from_slice(&2835i32.to_le_bytes());
-    buf.extend_from_slice(&2835i32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    // RGBA -> BGRA
-    for px in rgba.chunks_exact(4) {
-        buf.push(px[2]);
-        buf.push(px[1]);
-        buf.push(px[0]);
-        buf.push(px[3]);
-    }
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(&buf)?;
-    Ok(())
-}
-
-static PREVIEW_SEQ: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct PreviewRequest {
     pub input_path: String,
@@ -374,23 +336,26 @@ pub struct PreviewRequest {
     pub view_mode: String, // "raw" | "lut"
     pub highlight: f32,
     pub grain: f32,
+    pub fast_scrub: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct PreviewResponse {
-    pub before_path: String,
-    pub after_path: String,
-    pub width: u32,
-    pub height: u32,
-    pub sr_width: u32,
-    pub sr_height: u32,
-    pub elapsed_ms: f64,
-    pub cache_hit: bool,
-    pub vsr_used: String,
-    pub seq: u64,
+struct PreviewHeaderJson {
+    width: u32,
+    height: u32,
+    sr_width: u32,
+    sr_height: u32,
+    elapsed_ms: f64,
+    cache_hit: bool,
+    vsr_used: String,
 }
 
-pub fn execute_native_preview(req: PreviewRequest) -> Result<PreviewResponse> {
+/// Returns a single binary payload directly over Tauri IPC (zero disk I/O, zero asset-protocol caching):
+/// [0..4]               u32 LE json_len
+/// [4..4+json_len]      UTF-8 JSON PreviewHeaderJson
+/// [4+json_len..+rgba]  rgba_before (width * height * 4)
+/// [..+rgba]            rgba_after  (width * height * 4)
+pub fn execute_native_preview_binary(req: PreviewRequest) -> Result<Vec<u8>> {
     let shader_path = locate_shader_path()?;
     let c_in = CString::new(req.input_path.as_bytes())?;
     let c_shader = CString::new(shader_path.to_string_lossy().as_bytes())?;
@@ -399,7 +364,8 @@ pub fn execute_native_preview(req: PreviewRequest) -> Result<PreviewResponse> {
         .as_ref()
         .and_then(|p| CString::new(p.as_bytes()).ok());
 
-    let use_realesrgan = if req.model_id == "metal-fast" {
+    let is_fast_scrub = req.fast_scrub.unwrap_or(false);
+    let use_realesrgan = if is_fast_scrub || req.model_id == "metal-fast" {
         0
     } else if req.weights_path.as_ref().is_some_and(|p| Path::new(p).exists()) {
         1
@@ -414,7 +380,7 @@ pub fn execute_native_preview(req: PreviewRequest) -> Result<PreviewResponse> {
             .map_or(std::ptr::null(), |s| s.as_ptr()),
         shader_path: c_shader.as_ptr(),
         time_sec: req.time_sec.max(0.0),
-        preview_max_width: 1440,
+        preview_max_width: if is_fast_scrub { 768 } else { 1440 },
         color_space: color_space_to_id(&req.color_space),
         view_mode: if req.view_mode == "raw" { 0 } else { 1 },
         itm_strength: (req.highlight / 100.0).clamp(0.0, 1.0),
@@ -443,23 +409,7 @@ pub fn execute_native_preview(req: PreviewRequest) -> Result<PreviewResponse> {
         bail!("{msg}");
     }
 
-    let seq = PREVIEW_SEQ.fetch_add(1, Ordering::Relaxed);
-    let slot = seq % 2; // rotate 2 temp files so disk never grows
-    let dir = std::env::temp_dir().join("cine_upscale_preview");
-    std::fs::create_dir_all(&dir)?;
-    let before_p = dir.join(format!("before_{slot}.bmp"));
-    let after_p = dir.join(format!("after_{slot}.bmp"));
-
-    let write_res = unsafe {
-        let b_slice = std::slice::from_raw_parts(raw.rgba_before, raw.rgba_bytes);
-        let a_slice = std::slice::from_raw_parts(raw.rgba_after, raw.rgba_bytes);
-        write_topdown_bmp(&before_p, raw.width, raw.height, b_slice)
-            .and_then(|_| write_topdown_bmp(&after_p, raw.width, raw.height, a_slice))
-    };
-
-    let resp = PreviewResponse {
-        before_path: before_p.to_string_lossy().into_owned(),
-        after_path: after_p.to_string_lossy().into_owned(),
+    let hdr = PreviewHeaderJson {
         width: raw.width,
         height: raw.height,
         sr_width: raw.sr_width,
@@ -467,11 +417,20 @@ pub fn execute_native_preview(req: PreviewRequest) -> Result<PreviewResponse> {
         elapsed_ms: raw.elapsed_ms,
         cache_hit: raw.cache_hit != 0,
         vsr_used: cstr_buf(&raw.vsr_used),
-        seq,
     };
-    unsafe { cine_native_free_preview(&mut raw) };
-    write_res?;
-    Ok(resp)
+    let json_bytes = serde_json::to_vec(&hdr)?;
+    let total_len = 4 + json_bytes.len() + raw.rgba_bytes * 2;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    unsafe {
+        let b_slice = std::slice::from_raw_parts(raw.rgba_before, raw.rgba_bytes);
+        let a_slice = std::slice::from_raw_parts(raw.rgba_after, raw.rgba_bytes);
+        out.extend_from_slice(b_slice);
+        out.extend_from_slice(a_slice);
+        cine_native_free_preview(&mut raw);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Deserialize)]

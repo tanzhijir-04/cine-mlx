@@ -40,7 +40,22 @@ struct ExtractParams {
     uint32_t batch_offset_elems;
 };
 
-struct VfiParams {
+struct PyrSizeParams {
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dst_w;
+    uint32_t dst_h;
+};
+
+struct FlowLevelParams {
+    uint32_t w;
+    uint32_t h;
+    uint32_t prev_w;
+    uint32_t prev_h;
+    int32_t has_prev;
+};
+
+struct VfiWarpParams {
     uint32_t width;
     uint32_t height;
     float t;
@@ -413,7 +428,11 @@ struct MetalRuntime {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> psoExtract = nil;
-    id<MTLComputePipelineState> psoVfi = nil;
+    id<MTLComputePipelineState> psoRgbToLuma = nil;
+    id<MTLComputePipelineState> psoDown2x = nil;
+    id<MTLComputePipelineState> psoLkLevel = nil;
+    id<MTLComputePipelineState> psoSmoothFlow = nil;
+    id<MTLComputePipelineState> psoWarpBlend = nil;
     id<MTLComputePipelineState> psoIllum = nil;
     id<MTLComputePipelineState> psoFusedExport = nil;
     id<MTLComputePipelineState> psoFusedPreview = nil;
@@ -446,16 +465,142 @@ struct MetalRuntime {
             return fn ? [device newComputePipelineStateWithFunction:fn error:&nsErr] : nil;
         };
         psoExtract = makePSO(@"bgra_tex_to_fp16_rgb");
-        psoVfi = makePSO(@"vfi_lk_interpolate");
+        psoRgbToLuma = makePSO(@"vfi_rgb_to_luma");
+        psoDown2x = makePSO(@"vfi_downsample_2x");
+        psoLkLevel = makePSO(@"vfi_lk_level");
+        psoSmoothFlow = makePSO(@"vfi_smooth_flow");
+        psoWarpBlend = makePSO(@"vfi_warp_blend");
         psoIllum = makePSO(@"itm_build_illum_map");
         psoFusedExport = makePSO(@"fused_resize_itm_log_yuv10");
         psoFusedPreview = makePSO(@"fused_preview_rgba8");
-        if (!psoExtract || !psoVfi || !psoIllum || !psoFusedExport || !psoFusedPreview) {
+        if (!psoExtract || !psoRgbToLuma || !psoDown2x || !psoLkLevel || !psoSmoothFlow || !psoWarpBlend ||
+            !psoIllum || !psoFusedExport || !psoFusedPreview) {
             err = "Failed to build Metal compute pipelines";
             return false;
         }
         loadedShaderPath = shader_path;
         return true;
+    }
+};
+
+// Reusable 4-Level Pyramid Optical Flow workspace (allocates once per video!)
+struct PyramidVfiContext {
+    static constexpr int LEVELS = 4;
+    uint32_t lw[LEVELS]{}, lh[LEVELS]{};
+    id<MTLBuffer> luma0[LEVELS]{};
+    id<MTLBuffer> luma1[LEVELS]{};
+    id<MTLBuffer> flow01[LEVELS]{};
+    id<MTLBuffer> flow10[LEVELS]{};
+    id<MTLBuffer> flowTmp[LEVELS]{};
+
+    void init(id<MTLDevice> dev, uint32_t w, uint32_t h) {
+        uint32_t cw = w, ch = h;
+        for (int i = 0; i < LEVELS; ++i) {
+            lw[i] = cw; lh[i] = ch;
+            size_t n = size_t(cw) * size_t(ch);
+            luma0[i]   = [dev newBufferWithLength:n * sizeof(float) options:MTLResourceStorageModePrivate];
+            luma1[i]   = [dev newBufferWithLength:n * sizeof(float) options:MTLResourceStorageModePrivate];
+            flow01[i]  = [dev newBufferWithLength:n * sizeof(float) * 2 options:MTLResourceStorageModePrivate];
+            flow10[i]  = [dev newBufferWithLength:n * sizeof(float) * 2 options:MTLResourceStorageModePrivate];
+            flowTmp[i] = [dev newBufferWithLength:n * sizeof(float) * 2 options:MTLResourceStorageModePrivate];
+            cw = std::max(16u, (cw + 1u) / 2u);
+            ch = std::max(16u, (ch + 1u) / 2u);
+        }
+    }
+
+    // Compute bidirectional 4-level pyramid optical flow once per input frame pair!
+    void compute_bidirectional_flow(id<MTLCommandQueue> queue, const MetalRuntime& rt, id<MTLBuffer> f0, id<MTLBuffer> f1) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+
+        auto gridFor = [](uint32_t w, uint32_t h) { return MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1); };
+
+        // 1. Extract L0 luma for both frames
+        [enc setComputePipelineState:rt.psoRgbToLuma];
+        PyrSizeParams sp0{lw[0], lh[0], lw[0], lh[0]};
+        [enc setBytes:&sp0 length:sizeof(sp0) atIndex:2];
+        [enc setBuffer:f0 offset:0 atIndex:0];
+        [enc setBuffer:luma0[0] offset:0 atIndex:1];
+        [enc dispatchThreadgroups:gridFor(lw[0], lh[0]) threadsPerThreadgroup:tg];
+        [enc setBuffer:f1 offset:0 atIndex:0];
+        [enc setBuffer:luma1[0] offset:0 atIndex:1];
+        [enc dispatchThreadgroups:gridFor(lw[0], lh[0]) threadsPerThreadgroup:tg];
+
+        // 2. Build L1..L3 downsampled Gaussian pyramids
+        [enc setComputePipelineState:rt.psoDown2x];
+        for (int i = 1; i < LEVELS; ++i) {
+            PyrSizeParams dp{lw[i - 1], lh[i - 1], lw[i], lh[i]};
+            [enc setBytes:&dp length:sizeof(dp) atIndex:2];
+            [enc setBuffer:luma0[i - 1] offset:0 atIndex:0];
+            [enc setBuffer:luma0[i] offset:0 atIndex:1];
+            [enc dispatchThreadgroups:gridFor(lw[i], lh[i]) threadsPerThreadgroup:tg];
+            [enc setBuffer:luma1[i - 1] offset:0 atIndex:0];
+            [enc setBuffer:luma1[i] offset:0 atIndex:1];
+            [enc dispatchThreadgroups:gridFor(lw[i], lh[i]) threadsPerThreadgroup:tg];
+        }
+
+        // 3. Coarse-to-fine LK solve + bilateral flow regularization for BOTH 0->1 and 1->0
+        for (int i = LEVELS - 1; i >= 0; --i) {
+            bool hasPrev = (i < LEVELS - 1);
+            FlowLevelParams fp{lw[i], lh[i], hasPrev ? lw[i + 1] : lw[i], hasPrev ? lh[i + 1] : lh[i], hasPrev ? 1 : 0};
+            PyrSizeParams sp{lw[i], lh[i], lw[i], lh[i]};
+            MTLSize gr = gridFor(lw[i], lh[i]);
+
+            // Forward flow 0 -> 1
+            [enc setComputePipelineState:rt.psoLkLevel];
+            [enc setBuffer:luma0[i] offset:0 atIndex:0];
+            [enc setBuffer:luma1[i] offset:0 atIndex:1];
+            [enc setBuffer:(hasPrev ? flow01[i + 1] : flow01[i]) offset:0 atIndex:2];
+            [enc setBuffer:flowTmp[i] offset:0 atIndex:3];
+            [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+            [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
+
+            [enc setComputePipelineState:rt.psoSmoothFlow];
+            [enc setBuffer:flowTmp[i] offset:0 atIndex:0];
+            [enc setBuffer:flow01[i] offset:0 atIndex:1];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+            [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
+
+            // Backward flow 1 -> 0
+            [enc setComputePipelineState:rt.psoLkLevel];
+            [enc setBuffer:luma1[i] offset:0 atIndex:0];
+            [enc setBuffer:luma0[i] offset:0 atIndex:1];
+            [enc setBuffer:(hasPrev ? flow10[i + 1] : flow10[i]) offset:0 atIndex:2];
+            [enc setBuffer:flowTmp[i] offset:0 atIndex:3];
+            [enc setBytes:&fp length:sizeof(fp) atIndex:4];
+            [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
+
+            [enc setComputePipelineState:rt.psoSmoothFlow];
+            [enc setBuffer:flowTmp[i] offset:0 atIndex:0];
+            [enc setBuffer:flow10[i] offset:0 atIndex:1];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:2];
+            [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
+        }
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+
+    void synthesize(id<MTLCommandQueue> queue, const MetalRuntime& rt,
+                    id<MTLBuffer> f0, id<MTLBuffer> f1, float alpha, id<MTLBuffer> outBuf) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:rt.psoWarpBlend];
+        [enc setBuffer:f0 offset:0 atIndex:0];
+        [enc setBuffer:f1 offset:0 atIndex:1];
+        [enc setBuffer:flow01[0] offset:0 atIndex:2];
+        [enc setBuffer:flow10[0] offset:0 atIndex:3];
+        [enc setBuffer:outBuf offset:0 atIndex:4];
+        VfiWarpParams wp{lw[0], lh[0], alpha, 0};
+        [enc setBytes:&wp length:sizeof(wp) atIndex:5];
+        MTLSize tg = MTLSizeMake(16, 16, 1);
+        MTLSize gr = MTLSizeMake((lw[0] + 15) / 16, (lh[0] + 15) / 16, 1);
+        [enc dispatchThreadgroups:gr threadsPerThreadgroup:tg];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
     }
 };
 
@@ -906,7 +1051,7 @@ extern "C" int32_t cine_native_enhance(
         g_frames_total.store(expectedOutFrames);
 
         std::snprintf(out_result->vfi_used, sizeof(out_result->vfi_used), "%s",
-                      needVfi ? "metal-lk-flow (arbitrary-fps zero-copy)" : "passthrough (source fps)");
+                      needVfi ? "metal-pyramid4-bidirectional-flow" : "passthrough (source fps)");
 
         NSError* nsErr = nil;
         AVAssetReader* reader = [AVAssetReader assetReaderWithAsset:asset error:&nsErr];
@@ -1104,6 +1249,10 @@ extern "C" int32_t cine_native_enhance(
                 };
 
                 id<MTLBuffer> vfiTempBuf = needVfi ? [device newBufferWithLength:frameBytes options:MTLResourceStorageModeShared] : nil;
+                PyramidVfiContext pyrVfi;
+                if (needVfi) {
+                    pyrVfi.init(device, srcW, srcH);
+                }
                 double nextOutTime = 0.0;
                 double outDt = 1.0 / targetFps;
                 bool outTimeInit = false;
@@ -1168,6 +1317,7 @@ extern "C" int32_t cine_native_enhance(
                             double tPrev = CMTimeGetSeconds(prevPts);
                             double span = (tCur > tPrev + 1e-6) ? (tCur - tPrev) : (1.0 / srcFps);
                             bool firstCut = false;
+                            bool flowComputedForPair = false;
                             while (nextOutTime <= tCur + 1e-4 && !g_cancel_requested.load() && !hasError.load()) {
                                 float alpha = float(std::clamp((nextOutTime - tPrev) / span, 0.0, 1.0));
                                 CMTime outPts = CMTimeMakeWithSeconds(nextOutTime, 60000);
@@ -1176,18 +1326,11 @@ extern "C" int32_t cine_native_enhance(
                                 else if (alpha >= 0.98f) pushFrameToBatch(curFrameBuf, outPts, isCut);
                                 else if (cut) pushFrameToBatch(alpha < 0.5f ? prevFrameBuf : curFrameBuf, outPts, isCut);
                                 else {
-                                    id<MTLCommandBuffer> vcb = [cmdQueue commandBuffer];
-                                    id<MTLComputeCommandEncoder> venc = [vcb computeCommandEncoder];
-                                    [venc setComputePipelineState:g_metal.psoVfi];
-                                    [venc setBuffer:prevFrameBuf offset:0 atIndex:0];
-                                    [venc setBuffer:curFrameBuf offset:0 atIndex:1];
-                                    [venc setBuffer:vfiTempBuf offset:0 atIndex:2];
-                                    VfiParams vp{srcW, srcH, alpha, 0};
-                                    [venc setBytes:&vp length:sizeof(vp) atIndex:3];
-                                    [venc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
-                                    [venc endEncoding];
-                                    [vcb commit];
-                                    [vcb waitUntilCompleted];
+                                    if (!flowComputedForPair) {
+                                        pyrVfi.compute_bidirectional_flow(cmdQueue, g_metal, prevFrameBuf, curFrameBuf);
+                                        flowComputedForPair = true;
+                                    }
+                                    pyrVfi.synthesize(cmdQueue, g_metal, prevFrameBuf, curFrameBuf, alpha, vfiTempBuf);
                                     pushFrameToBatch(vfiTempBuf, outPts, false);
                                 }
                                 if (isCut) firstCut = true;

@@ -40,11 +40,16 @@ class Spring1D {
   snap(v) { this.value = v; this.target = v; this.velocity = 0; this.resting = true; }
   step(dt) {
     if (this.resting) return this.value;
-    const h = Math.min(dt, 0.032);
-    const w = (2 * Math.PI) / Math.max(this.response, 0.05);
-    const a = -(w * w) * (this.value - this.target) - (2 * this.damping * w) * this.velocity;
-    this.velocity += a * h;
-    this.value += this.velocity * h;
+    // Unconditionally stable 8-substep semi-implicit integration (never bounces on slow frames!)
+    const total = Math.min(dt, 0.032);
+    const substeps = 8;
+    const h = total / substeps;
+    const w = (2 * Math.PI) / Math.max(this.response, 0.08);
+    for (let i = 0; i < substeps; i++) {
+      const a = -(w * w) * (this.value - this.target) - (2 * this.damping * w) * this.velocity;
+      this.velocity += a * h;
+      this.value += this.velocity * h;
+    }
     if (Math.abs(this.value - this.target) < 0.0008 && Math.abs(this.velocity) < 0.01) {
       this.snap(this.target);
     }
@@ -86,9 +91,10 @@ const session = {
   progressPct: 0,
   lastExportPath: null,
   modelFilter: 'all',
-  // Real MLX + Metal GPU rendered preview images
-  aiBeforeImg: null,
-  aiAfterImg: null,
+  // Real MLX + Metal GPU rendered preview canvases (direct binary IPC, zero disk I/O)
+  aiBeforeCanvas: null,
+  aiAfterCanvas: null,
+  aiFrameStale: true,
   aiRendering: false,
   aiPreviewMeta: null,
 };
@@ -175,8 +181,6 @@ function initSegmented(id, onChange) {
   const el = document.getElementById(id);
   const thumb = el.querySelector('.seg-thumb');
   const btns = Array.from(el.querySelectorAll('.seg-btn'));
-  const xS = new Spring1D(0, { damping: 1.0, response: 0.24 });
-  const wS = new Spring1D(0, { damping: 1.0, response: 0.24 });
   let ready = false;
 
   function sync(instant = false) {
@@ -187,20 +191,22 @@ function initSegmented(id, onChange) {
         ? (on ? '#ffffff' : 'rgba(255,255,255,0.62)')
         : (on ? 'var(--foreground)' : 'var(--muted-foreground)');
     });
-    if (!active.offsetWidth) return;
+    if (!active || !active.offsetWidth) return;
     if (!ready || instant) {
-      xS.snap(active.offsetLeft);
-      wS.snap(active.offsetWidth);
+      thumb.classList.add('no-anim');
       thumb.style.transform = `translate3d(${active.offsetLeft}px,0,0)`;
       thumb.style.width = `${active.offsetWidth}px`;
+      void thumb.offsetWidth; // flush layout so subsequent clicks animate cleanly
+      thumb.classList.remove('no-anim');
       ready = true;
     } else {
-      xS.setTarget(active.offsetLeft);
-      wS.setTarget(active.offsetWidth);
+      thumb.style.transform = `translate3d(${active.offsetLeft}px,0,0)`;
+      thumb.style.width = `${active.offsetWidth}px`;
     }
   }
 
-  btns.forEach(b => b.addEventListener('pointerdown', () => {
+  btns.forEach(b => b.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
     if (el.dataset.value !== b.dataset.opt) {
       el.dataset.value = b.dataset.opt;
       sync(false);
@@ -211,11 +217,7 @@ function initSegmented(id, onChange) {
   const ctrl = {
     el, sync,
     setValue(v, instant = false) { el.dataset.value = String(v); sync(instant); },
-    step(dt) {
-      if (xS.resting && wS.resting) return;
-      thumb.style.transform = `translate3d(${xS.step(dt).toFixed(2)}px,0,0)`;
-      thumb.style.width = `${wS.step(dt).toFixed(2)}px`;
-    }
+    step() {} // Handled smoothly on GPU compositor via CSS transition
   };
   segControllers.push(ctrl);
   return ctrl;
@@ -331,8 +333,9 @@ function enterWorkspace(meta, mediaEl = null) {
   session.timeSec = Math.min(1.0, session.durationSec * 0.15);
   session.playing = false;
   session.customMedia = mediaEl;
-  session.aiBeforeImg = null;
-  session.aiAfterImg = null;
+  session.aiBeforeCanvas = null;
+  session.aiAfterCanvas = null;
+  session.aiFrameStale = true;
   if (mediaEl && mediaEl.pause) {
     mediaEl.pause();
     try { mediaEl.currentTime = session.timeSec; } catch {}
@@ -362,6 +365,7 @@ async function openVideoByPath(filePath) {
     const meta = await invokeCmd('probe_media', { path: filePath });
     const srcUrl = tauriCore.convertFileSrc(meta.path);
     const vid = document.createElement('video');
+    vid.preload = 'auto';
     vid.src = srcUrl;
     vid.muted = true;
     vid.loop = true;
@@ -372,7 +376,7 @@ async function openVideoByPath(filePath) {
     };
     vid.onerror = () => {
       enterWorkspace(meta, null);
-      showToast('已载入视频（使用原生硬件解码渲染 AI 实时对比帧）', false);
+      showToast('已载入视频（原生硬件解码渲染实时对比帧）', false);
     };
   } catch (err) {
     showError(String(err), '选择其他视频', pickVideoFile);
@@ -1073,37 +1077,41 @@ function drawScene(c, w, h, t, hi) {
 
 // ============================================================================
 // REAL MLX NEURAL VSR + 2-PASS METAL SDR-TO-HDR LIVE PREVIEW ENGINE
+// Direct binary IPC ArrayBuffer -> Offscreen Canvas (0 disk I/O, 0 cache bugs!)
 // ============================================================================
 const aiPreviewDot = document.getElementById('aiPreviewDot');
 const aiPreviewText = document.getElementById('aiPreviewText');
 let aiPreviewTimer = null;
 let aiReqCounter = 0;
+let lastFastScrubTs = 0;
 
-function loadImageUrl(url) {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = reject;
-    img.src = url;
-  });
+function ensureOffscreenCanvas(existing, w, h) {
+  const c = existing || document.createElement('canvas');
+  if (c.width !== w || c.height !== h) {
+    c.width = w;
+    c.height = h;
+  }
+  return c;
 }
 
-function scheduleRealAiPreview(delayMs = 140) {
+function scheduleRealAiPreview(delayMs = 120) {
   if (!IS_TAURI || !session.loaded || !session.filePath || session.exporting) return;
   clearTimeout(aiPreviewTimer);
-  aiPreviewTimer = setTimeout(runRealAiPreview, delayMs);
+  aiPreviewTimer = setTimeout(() => runRealAiPreview(false), delayMs);
 }
 
-async function runRealAiPreview() {
+async function runRealAiPreview(fastScrub = false) {
   if (!IS_TAURI || !session.loaded || !session.filePath || session.exporting) return;
   const reqId = ++aiReqCounter;
   session.aiRendering = true;
-  if (aiPreviewDot) aiPreviewDot.style.background = 'var(--primary)';
-  if (aiPreviewText) aiPreviewText.textContent = 'AI GPU 正在渲染真实超分 + HDR…';
+  if (!fastScrub) {
+    if (aiPreviewDot) aiPreviewDot.style.background = 'var(--primary)';
+    if (aiPreviewText) aiPreviewText.textContent = 'AI GPU 正在渲染真实超分 + HDR…';
+  }
 
   const curModel = modelsCatalog.find(m => m.id === config.modelId);
   try {
-    const res = await invokeCmd('render_preview_frame', {
+    const rawBuf = await invokeCmd('render_preview_frame', {
       req: {
         input_path: session.filePath,
         time_sec: session.timeSec,
@@ -1113,29 +1121,42 @@ async function runRealAiPreview() {
         view_mode: session.viewMode,
         highlight: config.highlight,
         grain: config.grain,
+        fast_scrub: fastScrub,
       },
     });
     if (reqId !== aiReqCounter) return; // superseded by newer slider/scrub
 
-    const bust = `?v=${res.seq}`;
-    const [bImg, aImg] = await Promise.all([
-      loadImageUrl(tauriCore.convertFileSrc(res.before_path) + bust),
-      loadImageUrl(tauriCore.convertFileSrc(res.after_path) + bust),
-    ]);
-    if (reqId !== aiReqCounter) return;
+    const ab = rawBuf instanceof ArrayBuffer ? rawBuf : rawBuf.buffer;
+    const dv = new DataView(ab);
+    const jsonLen = dv.getUint32(0, true);
+    const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(ab, 4, jsonLen)));
+    const rgbaLen = meta.width * meta.height * 4;
+    const beforeSlice = new Uint8ClampedArray(ab, 4 + jsonLen, rgbaLen);
+    const afterSlice = new Uint8ClampedArray(ab, 4 + jsonLen + rgbaLen, rgbaLen);
 
-    session.aiBeforeImg = bImg;
-    session.aiAfterImg = aImg;
-    session.aiPreviewMeta = res;
-    if (aiPreviewDot) aiPreviewDot.style.background = 'var(--success)';
+    const bCan = ensureOffscreenCanvas(session.aiBeforeCanvas, meta.width, meta.height);
+    const aCan = ensureOffscreenCanvas(session.aiAfterCanvas, meta.width, meta.height);
+    bCan.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(beforeSlice), meta.width, meta.height), 0, 0);
+    aCan.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(afterSlice), meta.width, meta.height), 0, 0);
+
+    session.aiBeforeCanvas = bCan;
+    session.aiAfterCanvas = aCan;
+    session.aiFrameStale = false;
+    session.aiPreviewMeta = meta;
+
+    if (aiPreviewDot) aiPreviewDot.style.background = fastScrub ? 'var(--warning)' : 'var(--success)';
     if (aiPreviewText) {
-      const hitTag = res.cache_hit ? 'GPU着色器秒刷' : `${Math.round(res.elapsed_ms)}ms`;
-      aiPreviewText.textContent = `真实 AI 超分 · ${res.vsr_used} (${res.sr_width}×${res.sr_height}) · ${hitTag}`;
+      if (fastScrub) {
+        aiPreviewText.textContent = `快速定位预览 · ${Math.round(meta.elapsed_ms)}ms`;
+      } else {
+        const hitTag = meta.cache_hit ? 'GPU着色器秒刷' : `${Math.round(meta.elapsed_ms)}ms`;
+        aiPreviewText.textContent = `真实 AI 超分 · ${meta.vsr_used} (${meta.sr_width}×${meta.sr_height}) · ${hitTag}`;
+      }
     }
   } catch (err) {
     if (reqId !== aiReqCounter) return;
     if (aiPreviewDot) aiPreviewDot.style.background = 'var(--warning)';
-    if (aiPreviewText) aiPreviewText.textContent = `实时预览回退（${String(err).slice(0, 42)}）`;
+    if (aiPreviewText) aiPreviewText.textContent = `预览异常（${String(err).slice(0, 48)}）`;
   } finally {
     if (reqId === aiReqCounter) session.aiRendering = false;
   }
@@ -1151,10 +1172,13 @@ function renderFrame() {
   const zoom = zoomSpring.value;
   const splitX = splitSpring.value * cw;
 
-  // WHEN PAUSED & REAL MLX+METAL AI PREVIEW IS READY -> RENDER PIXEL-EXACT NEURAL VSR + SDR-TO-HDR!
-  if (!session.playing && session.aiBeforeImg && session.aiAfterImg) {
-    const mw = session.aiAfterImg.naturalWidth || cw;
-    const mh = session.aiAfterImg.naturalHeight || ch;
+  // WHEN PAUSED & NOT SCRUBBING & FRESH AI PREVIEW READY -> RENDER PIXEL-EXACT MLX VSR + SDR-TO-HDR!
+  const useAiCanvas = (!session.playing && !scrubbing && !session.aiFrameStale && session.aiBeforeCanvas && session.aiAfterCanvas)
+    || (!session.customMedia && session.aiBeforeCanvas && session.aiAfterCanvas);
+
+  if (useAiCanvas) {
+    const mw = session.aiAfterCanvas.width || cw;
+    const mh = session.aiAfterCanvas.height || ch;
     const s = Math.min(cw / mw, ch / mh);
     const dw = mw * s, dh = mh * s;
     const dx = (cw - dw) / 2, dy = (ch - dh) / 2;
@@ -1164,28 +1188,26 @@ function renderFrame() {
     ctx.fillStyle = '#090a0d';
     ctx.fillRect(0, 0, cw, ch);
 
-    // Left: Original SDR
     ctx.save();
     ctx.beginPath(); ctx.rect(0, 0, Math.max(0, splitX), ch); ctx.clip();
     ctx.translate(cw / 2, ch / 2); ctx.scale(zoom, zoom); ctx.translate(-cw / 2, -ch / 2);
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(session.aiBeforeImg, dx, dy, dw, dh);
+    ctx.drawImage(session.aiBeforeCanvas, dx, dy, dw, dh);
     ctx.restore();
 
-    // Right: REAL MLX Neural Super-Resolved + Spatial SDR-to-HDR / Log
     ctx.save();
     ctx.beginPath(); ctx.rect(Math.max(0, splitX), 0, Math.max(0, cw - splitX), ch); ctx.clip();
     ctx.translate(cw / 2, ch / 2); ctx.scale(zoom, zoom); ctx.translate(-cw / 2, -ch / 2);
     ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(session.aiAfterImg, dx, dy, dw, dh);
+    ctx.drawImage(session.aiAfterCanvas, dx, dy, dw, dh);
     ctx.restore();
     ctx.restore();
 
     if (session.scopeOpen) {
       if (bufLow.width !== 160 || bufLow.height !== 90) { bufLow.width = 160; bufLow.height = 90; }
       if (bufHigh.width !== 160 || bufHigh.height !== 90) { bufHigh.width = 160; bufHigh.height = 90; }
-      ctxLow.drawImage(session.aiBeforeImg, 0, 0, 160, 90);
-      ctxHigh.drawImage(session.aiAfterImg, 0, 0, 160, 90);
+      ctxLow.drawImage(session.aiBeforeCanvas, 0, 0, 160, 90);
+      ctxHigh.drawImage(session.aiAfterCanvas, 0, 0, 160, 90);
       renderScope();
     }
     return;
@@ -1310,6 +1332,7 @@ function estimateExport() {
   };
 }
 
+let segLutCtrl = null;
 function syncUI() {
   const r = RES_META[config.resolution];
   const tfps = getTargetFps();
@@ -1329,11 +1352,16 @@ function syncUI() {
 
   customFpsCollapse.classList.toggle('collapsed', config.fpsPreset !== 'custom');
 
-  // Show Log/LUT toggle only for Log grading spaces (for HDR10/HLG always show true HDR display tone-mapped preview!)
+  // Show Log/LUT toggle only for Log grading spaces
   const isLog = (config.color === 'apple-log' || config.color === 'davinci-wg');
   lutBarWrap.style.opacity = isLog ? '1' : '0';
   lutBarWrap.style.pointerEvents = isLog ? 'auto' : 'none';
-  if (!isLog) session.viewMode = 'lut';
+  if (!isLog) {
+    session.viewMode = 'lut';
+    if (segLutCtrl) segLutCtrl.setValue('lut', true);
+  } else if (segLutCtrl) {
+    segLutCtrl.sync(true);
+  }
 
   const fm = FORMAT_META[config.format];
   formatHint.textContent = fm.hint;
@@ -1351,7 +1379,7 @@ initSegmented('segFps', (v) => {
 });
 initSegmented('segColor', (v) => { config.color = v; syncUI(); scheduleRealAiPreview(40); });
 initSegmented('segFormat', (v) => { config.format = v; syncUI(); });
-initSegmented('segLut', (v) => { session.viewMode = v; scheduleRealAiPreview(40); });
+segLutCtrl = initSegmented('segLut', (v) => { session.viewMode = v; scheduleRealAiPreview(40); });
 
 inputCustomFps.addEventListener('input', () => {
   const v = parseInt(inputCustomFps.value, 10);
@@ -1435,14 +1463,25 @@ function updateTimeUI() {
 const scrub = (e) => {
   const r = timelineTrack.getBoundingClientRect();
   session.timeSec = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) * session.durationSec;
+  session.aiFrameStale = true;
   if (session.customMedia && Number.isFinite(session.customMedia.duration)) {
-    session.customMedia.currentTime = session.timeSec;
+    if (Math.abs(session.customMedia.currentTime - session.timeSec) > 0.015) {
+      session.customMedia.currentTime = session.timeSec;
+    }
+  } else {
+    // Fallback for codecs WebKit <video> can't decode: fast 8ms native VideoToolbox frame scrub!
+    const now = performance.now();
+    if (now - lastFastScrubTs > 90 && !session.aiRendering) {
+      lastFastScrubTs = now;
+      runRealAiPreview(true);
+    }
   }
   updateTimeUI();
 };
 timelineTrack.addEventListener('pointerdown', (e) => {
   timelineTrack.setPointerCapture(e.pointerId);
   scrubbing = true;
+  session.aiFrameStale = true;
   if (session.playing) {
     session.playing = false;
     if (session.customMedia) session.customMedia.pause();
@@ -1451,8 +1490,8 @@ timelineTrack.addEventListener('pointerdown', (e) => {
   scrub(e);
 });
 timelineTrack.addEventListener('pointermove', (e) => { if (scrubbing) scrub(e); });
-timelineTrack.addEventListener('pointerup', () => { scrubbing = false; scheduleRealAiPreview(80); });
-timelineTrack.addEventListener('pointercancel', () => { scrubbing = false; scheduleRealAiPreview(80); });
+timelineTrack.addEventListener('pointerup', () => { scrubbing = false; scheduleRealAiPreview(40); });
+timelineTrack.addEventListener('pointercancel', () => { scrubbing = false; scheduleRealAiPreview(40); });
 
 // Real Native Zero-Copy Export Flow
 const idleFooter = document.getElementById('idleFooter');

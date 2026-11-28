@@ -5,8 +5,8 @@ mod native_bridge;
 use models::{DownloadManager, ModelInfo, delete_model_weights, list_model_catalog, model_weight_path};
 use monitor::{ResourceMonitor, ResourceSnapshot};
 use native_bridge::{
-    ExportRequest, MediaMetadata, PreviewRequest, PreviewResponse, clear_cache,
-    execute_native_export, execute_native_preview, probe_media_file, request_cancel, set_paused,
+    ExportRequest, MediaMetadata, PreviewRequest, clear_cache, execute_native_export,
+    execute_native_preview_binary, probe_media_file, request_cancel, set_paused,
     shutdown_and_release_all,
 };
 use std::path::{Path, PathBuf};
@@ -82,17 +82,18 @@ fn get_sample_video_path() -> Option<String> {
 }
 
 #[tauri::command]
-async fn render_preview_frame(mut req: PreviewRequest) -> Result<PreviewResponse, String> {
+async fn render_preview_frame(mut req: PreviewRequest) -> Result<tauri::ipc::Response, String> {
     if req.weights_path.is_none() && req.model_id != "metal-fast" {
         let p = model_weight_path(&req.model_id);
         if p.exists() {
             req.weights_path = Some(p.to_string_lossy().into_owned());
         }
     }
-    tokio::task::spawn_blocking(move || execute_native_preview(req))
+    let bytes = tokio::task::spawn_blocking(move || execute_native_preview_binary(req))
         .await
         .map_err(|e| format!("预览线程异常：{e}"))?
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
