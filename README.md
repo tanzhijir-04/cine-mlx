@@ -17,11 +17,11 @@
 <br />
 
 <sub>
+  <a href="https://tanzhijir-04.github.io/cine-mlx/"><strong>访问产品官网 &amp; 互动实测页</strong></a>
+  &nbsp;·&nbsp;
   <a href="https://github.com/tanzhijir-04/cine-mlx/releases">查看全部版本与 CLI 工具</a>
   &nbsp;·&nbsp;
   支持 macOS 14+ (Apple Silicon)
-  &nbsp;·&nbsp;
-  内置 GMNet AI 双权重，免装 Python 开箱即用
   &nbsp;·&nbsp;
   <a href="LICENSE">非商业开源 · 禁代码二次商用</a>
 </sub>

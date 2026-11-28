@@ -1,0 +1,1279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cine-MLX (Cine-Upscale) — Apple Silicon 原生 Rec.709 转 Log / HDR 工作站</title>
+  <meta name="description" content="专为 Apple Silicon 打造的纯离线视频工具：原生 MLX C++ 集成 GMNet (ICLR 2025) 神经逆色调映射，把 8-bit Rec.709 转成可进达芬奇精调的 10-bit Apple Log / DWG / 真 HDR10，体积仅为 ProRes 的约 1/30。" />
+  <link rel="icon" type="image/png" href="assets/icon.png" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #08090c;
+      --bg-elev: #111319;
+      --card: rgba(24, 27, 35, 0.72);
+      --card-solid: #151821;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.18);
+      --fg: #f5f5f7;
+      --fg-muted: rgba(235, 238, 245, 0.62);
+      --fg-subtle: rgba(235, 238, 245, 0.44);
+      --accent: #0a84ff;
+      --green: #30d158;
+      --amber: #ff9f0a;
+      --purple: #bf5af2;
+      --radius-lg: 22px;
+      --radius-md: 14px;
+    }
+
+    * { box-sizing: border-box; }
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      font-optical-sizing: auto;
+      max-width: 100%;
+      overflow-x: clip;
+    }
+    body {
+      margin: 0;
+      width: 100%;
+      max-width: 100%;
+      background:
+        radial-gradient(900px 520px at 50% -80px, rgba(10, 132, 255, 0.14), transparent 70%),
+        radial-gradient(640px 420px at 78% 12%, rgba(191, 90, 242, 0.08), transparent 72%),
+        var(--bg);
+      overflow-x: clip;
+      line-height: 1.55;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font-family: inherit; cursor: pointer; border: 0; background: none; color: inherit; }
+    .t-num { font-variant-numeric: tabular-nums; }
+    .t-mono {
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pressable {
+      transition: transform 100ms cubic-bezier(0.2, 0, 0, 1), background-color 150ms ease, border-color 150ms ease, filter 150ms ease;
+      touch-action: manipulation;
+    }
+    .pressable:active { transform: scale(0.97); }
+
+    /* ==================== TRANSLUCENT FLOATING NAV ==================== */
+    .nav-wrap {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(10, 11, 15, 0.72);
+      backdrop-filter: blur(22px) saturate(180%);
+      -webkit-backdrop-filter: blur(22px) saturate(180%);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .nav-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      height: 54px;
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.015em;
+    }
+    .brand img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: block;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 26px;
+      font-size: 13px;
+      color: var(--fg-muted);
+    }
+    .nav-links a:hover { color: var(--fg); }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .nav-gh {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--fg-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .nav-gh:hover { color: var(--fg); background: rgba(255, 255, 255, 0.07); }
+    .nav-dl {
+      height: 30px;
+      padding: 0 13px;
+      border-radius: 999px;
+      background: #ffffff;
+      color: #090a0d;
+      font-size: 12.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .nav-dl:hover { filter: brightness(0.92); }
+
+    /* ==================== CONTAINER & TYPOGRAPHY ==================== */
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+    section { padding: 84px 0; }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.055);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      font-size: 12px;
+      font-weight: 500;
+      color: rgba(245, 247, 252, 0.85);
+      letter-spacing: 0.01em;
+    }
+    .eyebrow-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--green);
+      box-shadow: 0 0 8px rgba(48, 209, 88, 0.7);
+    }
+    .sec-head-center {
+      text-align: center;
+      max-width: 780px;
+      margin: 0 auto 42px;
+    }
+    .sec-title {
+      margin: 12px 0 0;
+      font-size: clamp(1.5rem, 3.1vw, 2.35rem);
+      font-weight: 700;
+      line-height: 1.16;
+      letter-spacing: -0.028em;
+      text-wrap: balance;
+    }
+    .sec-desc {
+      margin: 14px auto 0;
+      max-width: 660px;
+      font-size: 15.5px;
+      color: var(--fg-muted);
+      line-height: 1.65;
+      text-wrap: balance;
+    }
+
+    /* ==================== HERO ==================== */
+    .hero {
+      padding: 72px 0 56px;
+      text-align: center;
+    }
+    .hero-icon {
+      width: 84px;
+      height: 84px;
+      margin: 0 auto 20px;
+      display: block;
+      filter: drop-shadow(0 18px 34px rgba(0, 0, 0, 0.65));
+    }
+    .hero-title {
+      margin: 18px auto 0;
+      max-width: 920px;
+      font-size: clamp(1.72rem, 4.35vw, 3.25rem);
+      font-weight: 700;
+      line-height: 1.12;
+      letter-spacing: -0.032em;
+      text-wrap: balance;
+      background: linear-gradient(180deg, #ffffff 15%, rgba(235, 240, 250, 0.78) 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .hero-sub {
+      margin: 20px auto 0;
+      max-width: 640px;
+      font-size: clamp(14.5px, 1.7vw, 17.5px);
+      color: var(--fg-muted);
+      line-height: 1.65;
+      text-wrap: balance;
+    }
+    .hero-cta {
+      margin-top: 32px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+
+    /* Official Apple Black Download Button */
+    .apple-dl-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 14px;
+      height: 62px;
+      padding: 0 20px 0 22px;
+      border-radius: 15px;
+      background: linear-gradient(180deg, #22242a 0%, #0c0d10 52%, #000000 100%);
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      box-shadow:
+        0 14px 36px rgba(0, 0, 0, 0.55),
+        inset 0 1px 0 rgba(255, 255, 255, 0.24);
+      color: #ffffff;
+      text-align: left;
+    }
+    .apple-dl-btn:hover {
+      border-color: rgba(255, 255, 255, 0.36);
+      filter: brightness(1.08);
+    }
+    .apple-dl-text {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.22;
+    }
+    .apple-dl-main {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+    .apple-dl-sub {
+      font-size: 11.5px;
+      color: rgba(255, 255, 255, 0.65);
+      margin-top: 2px;
+    }
+    .apple-dl-arrow {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.11);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-left: 4px;
+    }
+
+    .btn-outline {
+      height: 62px;
+      padding: 0 22px;
+      border-radius: 15px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      color: var(--fg);
+      font-size: 14.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn-outline:hover {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: rgba(255, 255, 255, 0.22);
+    }
+    .hero-meta {
+      margin-top: 16px;
+      font-size: 12px;
+      color: var(--fg-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+    }
+
+    /* Hero App Screenshot Frame */
+    .hero-shot-wrap {
+      margin: 48px auto 0;
+      max-width: 1020px;
+      padding: 8px;
+      border-radius: 22px;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.03));
+      box-shadow:
+        0 34px 90px rgba(0, 0, 0, 0.72),
+        0 0 120px rgba(10, 132, 255, 0.10);
+    }
+    .hero-shot-wrap img {
+      width: 100%;
+      display: block;
+      border-radius: 15px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    /* ==================== INTERACTIVE GMNET SPLIT COMPARATOR ==================== */
+    .demo-shell {
+      max-width: 960px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .mode-bar {
+      display: flex;
+      justify-content: center;
+    }
+    .seg-track {
+      position: relative;
+      display: inline-grid;
+      grid-template-columns: repeat(3, minmax(128px, 1fr));
+      padding: 4px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.055);
+      border: 1px solid var(--border);
+    }
+    .seg-thumb {
+      position: absolute;
+      top: 4px;
+      bottom: 4px;
+      left: 0;
+      border-radius: 8.5px;
+      background: #232734;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+      pointer-events: none;
+      transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--fg-muted);
+      white-space: nowrap;
+      transition: color 140ms ease;
+    }
+    .seg-btn.active { color: #ffffff; }
+
+    .compare-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 1200 / 996;
+      max-height: 580px;
+      border-radius: 20px;
+      overflow: hidden;
+      background: #0d0f14;
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.62);
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: pan-y;
+    }
+    .compare-img {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+      display: block;
+    }
+    .compare-after-clip {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      will-change: clip-path;
+    }
+    .compare-pill {
+      position: absolute;
+      top: 16px;
+      z-index: 12;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(14, 16, 22, 0.76);
+      backdrop-filter: blur(16px) saturate(180%);
+      -webkit-backdrop-filter: blur(16px) saturate(180%);
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      font-size: 12px;
+      font-weight: 500;
+      color: #ffffff;
+      pointer-events: none;
+    }
+    .compare-pill.left { left: 16px; }
+    .compare-pill.right { right: 16px; }
+
+    .wipe-line {
+      position: absolute;
+      top: 0; bottom: 0;
+      width: 1.5px;
+      background: rgba(255, 255, 255, 0.9);
+      box-shadow: 0 0 14px rgba(0, 0, 0, 0.6);
+      z-index: 18;
+      pointer-events: none;
+      will-change: transform;
+    }
+    .wipe-hit {
+      position: absolute;
+      top: 0; bottom: 0;
+      width: 52px;
+      margin-left: -26px;
+      z-index: 20;
+      cursor: ew-resize;
+      touch-action: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      will-change: transform;
+    }
+    .wipe-knob {
+      width: 38px;
+      height: 38px;
+      border-radius: 999px;
+      background: rgba(20, 22, 28, 0.78);
+      backdrop-filter: blur(14px) saturate(180%);
+      -webkit-backdrop-filter: blur(14px) saturate(180%);
+      border: 1.5px solid rgba(255, 255, 255, 0.78);
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: transform 110ms ease, background-color 140ms ease, color 140ms ease;
+    }
+    .wipe-hit:hover .wipe-knob { transform: scale(1.07); }
+    .wipe-hit.dragging .wipe-knob {
+      transform: scale(0.92);
+      background: #ffffff;
+      color: #0b0c10;
+    }
+    .compare-caption {
+      text-align: center;
+      font-size: 13px;
+      color: var(--fg-muted);
+    }
+
+    /* ==================== BENTO FEATURE GRID ==================== */
+    .bento-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+    .bento-card {
+      min-width: 0;
+      padding: 24px;
+      border-radius: var(--radius-lg);
+      background: var(--card);
+      border: 1px solid var(--border);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .bento-card.span-2 { grid-column: span 2; }
+    .bento-tag {
+      align-self: flex-start;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(10, 132, 255, 0.15);
+      color: #6cb8ff;
+    }
+    .bento-tag.green { background: rgba(48, 209, 88, 0.14); color: #6be589; }
+    .bento-tag.amber { background: rgba(255, 159, 10, 0.15); color: #ffc55c; }
+    .bento-tag.purple { background: rgba(191, 90, 242, 0.15); color: #db99ff; }
+    .bento-title {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+    .bento-text {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--fg-muted);
+      line-height: 1.62;
+    }
+
+    /* Compact Size Visual Bar inside Bento */
+    .size-bars {
+      margin-top: auto;
+      padding-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .size-bar-row { display: flex; flex-direction: column; gap: 5px; }
+    .size-bar-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+    .size-rail {
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.07);
+      overflow: hidden;
+    }
+    .size-fill-prores { width: 100%; height: 100%; border-radius: 999px; background: rgba(255, 255, 255, 0.26); }
+    .size-fill-hevc { width: 5.5%; min-width: 18px; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #30d158, #0a84ff); }
+
+    /* Preset Pills Preview inside Bento */
+    .preset-demo-row {
+      margin-top: auto;
+      padding-top: 8px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .preset-chip {
+      padding: 5px 11px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      background: rgba(255, 255, 255, 0.055);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      color: rgba(245, 247, 252, 0.85);
+    }
+    .preset-chip.primary {
+      background: rgba(10, 132, 255, 0.18);
+      border-color: rgba(10, 132, 255, 0.5);
+      color: #ffffff;
+    }
+
+    /* ==================== ARCHITECTURE & BENCHMARKS ==================== */
+    .arch-frame {
+      border-radius: 22px;
+      padding: 12px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+    }
+    .arch-frame img {
+      width: 100%;
+      display: block;
+      border-radius: 14px;
+    }
+    .bench-grid {
+      margin-top: 24px;
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+    .bench-card {
+      min-width: 0;
+      padding: 20px;
+      border-radius: 16px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .bench-val {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+    }
+    .bench-lbl {
+      margin-top: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+    .bench-sub {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--fg-muted);
+    }
+
+    /* ==================== INSTALL 3 STEPS ==================== */
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+    .step-card {
+      min-width: 0;
+      padding: 24px;
+      border-radius: var(--radius-lg);
+      background: var(--card);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .step-num {
+      width: 28px;
+      height: 28px;
+      border-radius: 999px;
+      background: rgba(10, 132, 255, 0.16);
+      color: #70bcff;
+      font-size: 13px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .cmd-box {
+      margin-top: auto;
+      min-width: 0;
+      max-width: 100%;
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: rgba(0, 0, 0, 0.45);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+      color: #d6e4ff;
+    }
+    .cmd-box code {
+      min-width: 0;
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .copy-btn {
+      flex-shrink: 0;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.11);
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 500;
+    }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.2); }
+
+    /* ==================== LEGAL & FOOTER ==================== */
+    .legal-box {
+      margin-top: 28px;
+      padding: 24px 26px;
+      border-radius: var(--radius-lg);
+      background: rgba(255, 159, 10, 0.055);
+      border: 1px solid rgba(255, 159, 10, 0.22);
+    }
+    .legal-title {
+      margin: 0 0 10px;
+      font-size: 15px;
+      font-weight: 650;
+      color: #ffd670;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .legal-list {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--fg-muted);
+      line-height: 1.65;
+    }
+    .legal-list strong { color: var(--fg); }
+
+    footer {
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 36px 0 48px;
+      font-size: 12.5px;
+      color: var(--fg-subtle);
+    }
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+    .footer-links {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+    .footer-links a:hover { color: var(--fg); }
+
+    /* ==================== RESPONSIVE & REDUCED MOTION ==================== */
+    @media (max-width: 900px) {
+      .bento-grid { grid-template-columns: 1fr; }
+      .bento-card.span-2 { grid-column: span 1; }
+      .bench-grid { grid-template-columns: repeat(2, 1fr); }
+      .steps-grid { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+      section { padding: 60px 0; }
+    }
+    @media (max-width: 600px) {
+      .container { padding: 0 16px; }
+      .nav-inner { padding: 0 14px; gap: 10px; }
+      .nav-gh span { display: none; }
+      .nav-gh { padding: 0 8px; }
+      .nav-dl { padding: 0 11px; font-size: 12px; }
+      .hero { padding: 48px 0 40px; }
+      .hero-icon { width: 72px; height: 72px; margin-bottom: 16px; }
+      .hero-title { font-size: 1.52rem; }
+      .hero-meta { flex-direction: column; gap: 4px; }
+      .hero-meta-sep { display: none; }
+      .hero-cta { flex-direction: column; align-items: stretch; gap: 10px; }
+      .apple-dl-btn, .btn-outline { width: 100%; justify-content: center; }
+      .seg-track { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
+      .seg-btn { font-size: 11px; padding: 8px 4px; overflow: hidden; text-overflow: ellipsis; }
+      .compare-pill {
+        top: 10px;
+        font-size: 10.5px;
+        padding: 4px 8px;
+        max-width: calc(50% - 14px);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .compare-pill.left { left: 10px; }
+      .compare-pill.right { right: 10px; }
+      .bench-grid { grid-template-columns: 1fr; }
+      .legal-box { padding: 18px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .seg-thumb, .pressable, .wipe-knob { transition: none !important; }
+    }
+    @media (prefers-reduced-transparency: reduce) {
+      .nav-wrap, .compare-pill, .wipe-knob { backdrop-filter: none; background: #14161d; }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- ==================== STICKY TRANSLUCENT NAV ==================== -->
+  <header class="nav-wrap">
+    <div class="nav-inner">
+      <a href="#" class="brand">
+        <img src="assets/icon.png" alt="Cine-MLX" />
+        <span>Cine-MLX</span>
+      </a>
+
+      <nav class="nav-links" aria-label="页面导航">
+        <a href="#compare">709 转 Log 实测</a>
+        <a href="#features">核心特性</a>
+        <a href="#architecture">零拷贝架构</a>
+        <a href="#install">安装与协议</a>
+      </nav>
+
+      <div class="nav-actions">
+        <a class="nav-gh pressable" href="https://github.com/tanzhijir-04/cine-mlx" target="_blank" rel="noopener">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1-.02-1.96-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.08 11.08 0 0 1 5.8 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          <span>GitHub</span>
+        </a>
+        <a id="navDlBtn" class="nav-dl pressable" href="https://github.com/tanzhijir-04/cine-mlx/releases/latest">下载 macOS 版</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- ==================== HERO ==================== -->
+    <section class="hero">
+      <div class="container">
+        <img src="assets/icon.png" alt="Cine-Upscale 图标" class="hero-icon" />
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span id="heroBadgeText">Apple Silicon 原生 · 纯离线开源免费</span>
+        </div>
+
+        <h1 class="hero-title">把普通 Rec.709，<br />转成能进达芬奇精调的 10-bit Log</h1>
+
+        <p class="hero-sub">
+          专为 M 系列芯片打造。原生 MLX C++ 接入开源 <strong>GMNet</strong> 神经高光重建，
+          在本地还原物理线性宽容度，直出 Apple Log、DWG 或真 HDR10，体积只有 ProRes 的约 1/30。
+        </p>
+
+        <div class="hero-cta">
+          <a id="heroDlBtn" class="apple-dl-btn pressable" href="https://github.com/tanzhijir-04/cine-mlx/releases/latest">
+            <svg width="24" height="28" viewBox="0 0 24 24" fill="#ffffff" aria-hidden="true">
+              <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.97 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.09-.52 2.72-1.3z"/>
+            </svg>
+            <span class="apple-dl-text">
+              <span class="apple-dl-main">下载 macOS 安装包</span>
+              <span id="heroDlSub" class="apple-dl-sub t-num">Apple Silicon · DMG</span>
+            </span>
+            <span class="apple-dl-arrow" aria-hidden="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v12"/><polyline points="7 12 12 17 17 12"/><line x1="5" y1="20" x2="19" y2="20"/></svg>
+            </span>
+          </a>
+
+          <a class="btn-outline pressable" href="https://github.com/tanzhijir-04/cine-mlx" target="_blank" rel="noopener">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1-.02-1.96-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.08 11.08 0 0 1 5.8 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.13 0 1.54-.01 2.78-.01 3.16 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+            <span>查看 GitHub 源码</span>
+          </a>
+        </div>
+
+        <div class="hero-meta">
+          <span>支持 macOS 14+ (Apple Silicon)</span>
+          <span class="hero-meta-sep">·</span>
+          <span>内置 GMNet 双权重，免装 Python</span>
+          <span class="hero-meta-sep">·</span>
+          <span>开源免费 · 禁止代码二次商用</span>
+        </div>
+
+        <div class="hero-shot-wrap">
+          <img src="assets/cine-mlx-ui.jpg" alt="Cine-Upscale 桌面工作台界面：左侧 Rec.709 与 Apple Log 分屏对比，右侧独立模块开关与达芬奇交付面板" />
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== INTERACTIVE REAL GMNET COMPARATOR ==================== -->
+    <section id="compare">
+      <div class="container">
+        <div class="sec-head-center">
+          <div class="eyebrow">真机 MLX BF16 实测对比</div>
+          <h2 class="sec-title">不是简单拉灰，是 AI 真的看懂了光源</h2>
+          <p class="sec-desc">
+            拖动中间滑块直接对比。下方全部画面均由本工具内置的 <strong>GMNet (ICLR 2025)</strong> 在 M1 Pro 上实跑生成——
+            AI 精准锁定发光屏幕、台灯与金属反光，不动暗部噪点也不毁肤色。
+          </p>
+        </div>
+
+        <div class="demo-shell">
+          <div class="mode-bar">
+            <div id="demoSeg" class="seg-track" role="tablist" aria-label="对比模式">
+              <div id="demoSegThumb" class="seg-thumb"></div>
+              <button class="seg-btn active" data-mode="pull" role="tab" aria-selected="true">模拟达芬奇压 -1.5 EV</button>
+              <button class="seg-btn" data-mode="log" role="tab" aria-selected="false">原片 vs Apple Log</button>
+              <button class="seg-btn" data-mode="gainmap" role="tab" aria-selected="false">AI 高光热力图</button>
+            </div>
+          </div>
+
+          <div id="compareStage" class="compare-stage">
+            <img id="imgBefore" class="compare-img" src="assets/demo/demo_sdr_pull.jpg" alt="处理前对比图" draggable="false" />
+            <div id="afterClip" class="compare-after-clip">
+              <img id="imgAfter" class="compare-img" src="assets/demo/demo_hdr_pull.jpg" alt="处理后对比图" draggable="false" />
+            </div>
+
+            <span id="lblLeft" class="compare-pill left">原 709 压暗 -1.5 EV（死灰）</span>
+            <span id="lblRight" class="compare-pill right">GMNet HDR 压暗 -1.5 EV（高光通透）</span>
+
+            <div id="wipeLine" class="wipe-line"></div>
+            <div id="wipeHit" class="wipe-hit" role="slider" aria-label="拖动分屏对比" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+              <div class="wipe-knob">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="9 18 3 12 9 6"></polyline>
+                  <polyline points="15 6 21 12 15 18"></polyline>
+                </svg>
+              </div>
+            </div>
+          </div>
+
+          <div id="compareCaption" class="compare-caption">
+            同样把曝光压暗 1.5 档：左边 8-bit 709 整片发灰发闷，右边经过 GMNet 线性高光重建后，屏幕与暖光依然保留通透爆发力。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== BENTO FEATURES ==================== -->
+    <section id="features">
+      <div class="container">
+        <div class="sec-head-center">
+          <div class="eyebrow">专为剪辑与调色工作流打磨</div>
+          <h2 class="sec-title">你需要的都在面板里，不需要的一键关掉</h2>
+          <p class="sec-desc">从 709 转 Log 到最终交付，每一层都直接运行在 Apple Silicon 统一内存上。</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card span-2">
+            <span class="bento-tag amber">ICLR 2025 · 原生 BF16 MLX</span>
+            <h3 class="bento-title">GMNet 神经逆色调映射，一套权重通吃 Log 与 HDR</h3>
+            <p class="bento-text">
+              内置「实拍 1015 nit」与「电影 800 nit」双权重。模型预测对数 HDR Gain Map 还原物理线性光，
+              再通过 Metal 边缘感知联合双边上采样、视频时域 EMA 防频闪（镜头硬切自动重置）与官方白皮书曲线，
+              准确输出 Apple Log、DaVinci Wide Gamut、HDR10 PQ 或 HLG，不糊原片锐度，不偏人脸肤色。
+            </p>
+            <div class="preset-demo-row">
+              <span class="preset-chip primary">Apple Log</span>
+              <span class="preset-chip">DaVinci Wide Gamut</span>
+              <span class="preset-chip">HDR10 PQ (1000 nit)</span>
+              <span class="preset-chip">BT.2100 HLG</span>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <span class="bento-tag green">~1 / 30 体积</span>
+            <h3 class="bento-title">真 10-bit，告别硬盘焦虑</h3>
+            <p class="bento-text">
+              默认调用 Apple 硬件 HEVC Main10，保留 10-bit 调色空间的同时把码率压到极低，剪辑回放也更轻快。
+            </p>
+            <div class="size-bars">
+              <div class="size-bar-row">
+                <div class="size-bar-meta"><span>ProRes 422 HQ (1080p48)</span><span class="t-mono">~300 Mbps</span></div>
+                <div class="size-rail"><div class="size-fill-prores"></div></div>
+              </div>
+              <div class="size-bar-row">
+                <div class="size-bar-meta"><span style="color:#fff;">HEVC 10-bit Apple Log</span><span class="t-mono" style="color:#6be589;">~7.4 Mbps</span></div>
+                <div class="size-rail"><div class="size-fill-hevc"></div></div>
+              </div>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <span class="bento-tag">自由组合</span>
+            <h3 class="bento-title">转 Log / 超分 / 补帧独立开关</h3>
+            <p class="bento-text">
+              三个核心模块各自拥有独立开关，关掉即彻底跳过对应底层 GPU 管线。只想纯粹 709 转 Log？关掉超分与补帧，原分辨率原帧率飞速直出。
+            </p>
+          </article>
+
+          <article class="bento-card span-2">
+            <span class="bento-tag purple">DaVinci Deliver 体验</span>
+            <h3 class="bento-title">专业级视频交付面板与 5 套一键预设</h3>
+            <p class="bento-text">
+              直接配好 5 套剪辑师高频预设，也支持手动细调封装格式（.mov / .mp4）、视频编码（HEVC 10-bit / ProRes 422 / LT / HQ / H.264）、色度采样（4:2:0 / 4:2:2 自动硬件探测）、智能画质或限速码率（8–150 Mbps）、关键帧间隔及音频直通 / AAC / 静音。
+            </p>
+            <div class="preset-demo-row">
+              <span class="preset-chip primary">达芬奇精调</span>
+              <span class="preset-chip">FCPX ProRes</span>
+              <span class="preset-chip">紧凑 10-bit</span>
+              <span class="preset-chip">HDR10 直出</span>
+              <span class="preset-chip">SDR 通用</span>
+            </div>
+          </article>
+
+          <article class="bento-card">
+            <span class="bento-tag">双架构超分 + 4 层光流</span>
+            <h3 class="bento-title">老素材也能拉上 4K / 120fps</h3>
+            <p class="bento-text">
+              原生 C++ MLX 支持 Real-ESRGAN 通用/降噪/23 层精细修复/动漫 6B 超分；内置 4 层金字塔双向光流，支持 1–240 fps 任意帧率补帧且硬切自动防重影。
+            </p>
+          </article>
+
+          <article class="bento-card span-2">
+            <span class="bento-tag green">克制的桌面软件修养</span>
+            <h3 class="bento-title">纯离线运算 · 关窗立即清显存 · 静默热更新</h3>
+            <p class="bento-text">
+              所有视频只在你本地 Mac 上处理，绝不上传云端。内置 CPU / 统一内存 / MLX 显存实时监控（按 M 键），关闭窗口立刻中止任务、清空显存池并退出进程，不在后台偷跑。后续有新版本时支持启动静默提醒与一键原地热更新，你也可以随时拒绝或跳过。
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== ARCHITECTURE & BENCHMARKS ==================== -->
+    <section id="architecture">
+      <div class="container">
+        <div class="sec-head-center">
+          <div class="eyebrow">单进程零拷贝管线</div>
+          <h2 class="sec-title">甩掉 FFmpeg 管道，显存和速度才真正释放</h2>
+          <p class="sec-desc">
+            从 VideoToolbox 硬件解码到 Metal 光流、MLX C++ 推理、再直写 10-bit IOSurface 硬件编码，全链路在 Apple 统一内存内零跨进程拷贝。
+          </p>
+        </div>
+
+        <div class="arch-frame">
+          <img src="assets/architecture.svg" alt="Cine-MLX 原生零拷贝架构图" />
+        </div>
+
+        <div class="bench-grid">
+          <div class="bench-card">
+            <div class="bench-val t-mono" style="color:#6be589;">18.1 fps</div>
+            <div class="bench-lbl">1080p GMNet AI 极速</div>
+            <div class="bench-sub t-num">M1 Pro BF16 · 仅 258 MB 显存</div>
+          </div>
+          <div class="bench-card">
+            <div class="bench-val t-mono" style="color:#6cb8ff;">53.5 fps</div>
+            <div class="bench-lbl">1080p48 纯 Metal + 4 层光流</div>
+            <div class="bench-sub t-num">真 10-bit HDR10 · 0 MB MLX 显存</div>
+          </div>
+          <div class="bench-card">
+            <div class="bench-val t-mono" style="color:#ffc55c;">&lt; 10 ms</div>
+            <div class="bench-lbl">GPU 预览参数秒刷</div>
+            <div class="bench-sub">切 Log / 拉高光 / 切还原零卡顿</div>
+          </div>
+          <div class="bench-card">
+            <div class="bench-val t-mono" style="color:#db99ff;">0.00026</div>
+            <div class="bench-lbl">BF16 vs FP32 平均误差</div>
+            <div class="bench-sub">零 FP16 溢出 · 显存占用直接减半</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== 3-STEP INSTALL & LEGAL ==================== -->
+    <section id="install">
+      <div class="container">
+        <div class="sec-head-center">
+          <div class="eyebrow">开箱即用 · 免装 Python</div>
+          <h2 class="sec-title">三步上手，直接拖进达芬奇</h2>
+          <p class="sec-desc">安装包已内置 MLX 运行时、Metal 着色器与 GMNet 双权重，下载完即可离线运行。</p>
+        </div>
+
+        <div class="steps-grid">
+          <div class="step-card">
+            <span class="step-num">1</span>
+            <h3 class="bento-title" style="font-size:17px;">下载并拖入应用程序</h3>
+            <p class="bento-text">下载上方 macOS DMG 安装包，打开后将 <strong>Cine-Upscale.app</strong> 拖进「应用程序 (Applications)」。</p>
+          </div>
+
+          <div class="step-card">
+            <span class="step-num">2</span>
+            <h3 class="bento-title" style="font-size:17px;">首次打开解除系统拦截</h3>
+            <p class="bento-text">因个人开源项目暂未购置苹果年费公证证书，如遇“已损坏”提示，双击 DMG 里的<strong>「首次打开若提示已损坏请点我.command」</strong>，或复制执行：</p>
+            <div class="cmd-box t-mono">
+              <code id="fixCmd">xattr -cr /Applications/Cine-Upscale.app</code>
+              <button id="btnCopyCmd" class="copy-btn pressable">复制</button>
+            </div>
+          </div>
+
+          <div class="step-card">
+            <span class="step-num">3</span>
+            <h3 class="bento-title" style="font-size:17px;">拖入视频，选预设导出</h3>
+            <p class="bento-text">拖入 8-bit Rec.709 素材，在右侧选「达芬奇精调」预设即可直出 10-bit Apple Log，需要 AI 超分时在右上角「模型管理」按需下载。</p>
+          </div>
+        </div>
+
+        <!-- Legal & Open Source Notice -->
+        <div class="legal-box">
+          <h3 class="legal-title">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <span>开源协议与法律声明</span>
+          </h3>
+          <ul class="legal-list">
+            <li><strong>开源免费 · 严禁代码二次商用</strong>：本项目采用非商业开源许可（<a href="https://github.com/tanzhijir-04/cine-mlx/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration:underline;color:#fff;">查看完整 LICENSE</a>）。欢迎个人免费使用、学习研究与非商业修改；未经作者（@tanzhijir-04）明确书面授权，严禁对源代码、安装包或衍生版本进行付费转卖、整合包售卖、去除署名分发或商业软件套壳。</li>
+            <li><strong>用户导出成片 100% 归你所有</strong>：本软件纯本地离线运行，不收集也不上传任何素材。你用本软件转换、调色或导出的视频作品归你本人所有。</li>
+            <li><strong>第三方开源模型与致谢</strong>：集成的 <a href="https://github.com/qtlark/GMNet" target="_blank" rel="noopener" style="text-decoration:underline;">GMNet (ICLR 2025)</a>、<a href="https://github.com/xinntao/Real-ESRGAN" target="_blank" rel="noopener" style="text-decoration:underline;">Real-ESRGAN</a>、<a href="https://github.com/ml-explore/mlx" target="_blank" rel="noopener" style="text-decoration:underline;">Apple MLX</a> 与 Tauri v2 均归各自原作者所有，并受其原始开源协议约束。</li>
+            <li><strong>商标与免责声明</strong>：Apple、Apple Silicon、Apple Log、ProRes、macOS、Final Cut Pro 为 Apple Inc. 商标；DaVinci Resolve、DaVinci Wide Gamut 为 Blackmagic Design 商标。本项目为独立开源项目，与上述公司无官方隶属关系。软件按现状提供，处理重要素材前请做好原片备份。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>© 2026 <strong>@tanzhijir-04</strong> · Cine-MLX (Cine-Upscale) · 非商业开源项目</div>
+      <div class="footer-links">
+        <a href="https://github.com/tanzhijir-04/cine-mlx" target="_blank" rel="noopener">GitHub 仓库</a>
+        <a href="https://github.com/tanzhijir-04/cine-mlx/releases" target="_blank" rel="noopener">全部版本</a>
+        <a href="https://github.com/tanzhijir-04/cine-mlx/blob/main/LICENSE" target="_blank" rel="noopener">许可协议</a>
+        <a href="https://github.com/tanzhijir-04" target="_blank" rel="noopener">作者主页</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    // =========================================================================
+    // 1. Apple Fluid 1D Spring Physics (8-substep semi-implicit, interruptible)
+    // =========================================================================
+    const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const projectMomentum = (v, d = 0.99) => (v / 1000) * d / (1 - d);
+    const rubberband = (x, dim, c = 0.5) => (x * dim * c) / (dim + c * Math.abs(x));
+
+    class Spring1D {
+      constructor(initial = 0.5) {
+        this.value = initial; this.target = initial; this.velocity = 0;
+        this.damping = 1.0; this.response = 0.34; this.resting = true;
+      }
+      setTarget(t, { velocity = null, damping = 1.0, response = 0.34 } = {}) {
+        this.target = t;
+        if (velocity !== null) this.velocity = velocity;
+        this.damping = damping; this.response = response;
+        if (reducedMotion()) { this.snap(t); } else { this.resting = false; }
+      }
+      snap(v) { this.value = v; this.target = v; this.velocity = 0; this.resting = true; }
+      step(dt) {
+        if (this.resting) return this.value;
+        const h = Math.min(dt, 0.032) / 8;
+        const w = (2 * Math.PI) / Math.max(this.response, 0.08);
+        for (let i = 0; i < 8; i++) {
+          const a = -(w * w) * (this.value - this.target) - (2 * this.damping * w) * this.velocity;
+          this.velocity += a * h;
+          this.value += this.velocity * h;
+        }
+        if (Math.abs(this.value - this.target) < 0.0005 && Math.abs(this.velocity) < 0.008) {
+          this.snap(this.target);
+        }
+        return this.value;
+      }
+    }
+
+    // =========================================================================
+    // 2. Interactive GMNet Split Comparator (1:1 Drag + Momentum Flick)
+    // =========================================================================
+    const COMPARE_MODES = {
+      pull: {
+        before: 'assets/demo/demo_sdr_pull.jpg',
+        after: 'assets/demo/demo_hdr_pull.jpg',
+        left: '原 709 压暗 -1.5 EV（死灰）',
+        right: 'GMNet HDR 压暗 -1.5 EV（高光通透）',
+        caption: '同样把曝光压暗 1.5 档：左边 8-bit 709 整片发灰发闷，右边经过 GMNet 线性高光重建后，屏幕与暖光依然保留通透爆发力。',
+      },
+      log: {
+        before: 'assets/demo/demo_rec709.jpg',
+        after: 'assets/demo/demo_apple_log.jpg',
+        left: '原片 8-bit Rec.709',
+        right: 'GMNet → 官方 Apple Log 灰片',
+        caption: 'AI 先重建真实线性光，再套用官方 Apple Log 白皮书曲线压缩宽容度；导入达芬奇挂载 Apple Log CST 即可顺畅调色。',
+      },
+      gainmap: {
+        before: 'assets/demo/demo_rec709.jpg',
+        after: 'assets/demo/demo_gainmap.jpg',
+        left: '原片 8-bit Rec.709',
+        right: 'GMNet 预测 HDR Gain Map 热力图',
+        caption: 'AI 预测出的高光增益热力图：高亮区精准锁定在台灯灯罩、屏幕发光天空与金属高光，暗部桌面与中灰几乎不动。',
+      },
+    };
+
+    const stage = document.getElementById('compareStage');
+    const afterClip = document.getElementById('afterClip');
+    const wipeLine = document.getElementById('wipeLine');
+    const wipeHit = document.getElementById('wipeHit');
+    const imgBefore = document.getElementById('imgBefore');
+    const imgAfter = document.getElementById('imgAfter');
+    const lblLeft = document.getElementById('lblLeft');
+    const lblRight = document.getElementById('lblRight');
+    const compareCaption = document.getElementById('compareCaption');
+
+    const split = new Spring1D(0.5);
+    let dragging = false, grabOff = 0, hist = [];
+
+    function paintSplit(ratio) {
+      const w = stage.clientWidth || 1;
+      const clampedPct = Math.max(0, Math.min(100, ratio * 100));
+      const x = ratio * w;
+      afterClip.style.clipPath = `inset(0 0 0 ${clampedPct.toFixed(3)}%)`;
+      wipeLine.style.transform = `translate3d(${x.toFixed(2)}px,0,0)`;
+      wipeHit.style.transform = `translate3d(${x.toFixed(2)}px,0,0)`;
+      wipeHit.setAttribute('aria-valuenow', String(Math.round(clampedPct)));
+    }
+
+    wipeHit.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      wipeHit.setPointerCapture(e.pointerId);
+      wipeHit.classList.add('dragging');
+      dragging = true;
+      const r = stage.getBoundingClientRect();
+      grabOff = (e.clientX - r.left) - split.value * r.width;
+      split.snap(split.value);
+      hist = [{ x: e.clientX, t: performance.now() }];
+    });
+    wipeHit.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const r = stage.getBoundingClientRect();
+      let x = (e.clientX - r.left) - grabOff;
+      if (x < 18) x = 18 - rubberband(18 - x, r.width * 0.22, 0.5);
+      else if (x > r.width - 18) x = (r.width - 18) + rubberband(x - (r.width - 18), r.width * 0.22, 0.5);
+      split.snap(x / r.width);
+      paintSplit(split.value);
+      hist.push({ x: e.clientX, t: performance.now() });
+      if (hist.length > 6) hist.shift();
+    });
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      wipeHit.classList.remove('dragging');
+      const r = stage.getBoundingClientRect();
+      let v = 0;
+      if (hist.length >= 2) {
+        const dt = (hist[hist.length - 1].t - hist[0].t) / 1000;
+        if (dt > 0.004 && dt < 0.25) v = (hist[hist.length - 1].x - hist[0].x) / dt;
+      }
+      const targetPx = Math.min(r.width - 24, Math.max(24, split.value * r.width + projectMomentum(v, 0.988)));
+      const flick = Math.abs(v) > 380;
+      split.setTarget(targetPx / r.width, { velocity: v / r.width, damping: flick ? 0.84 : 1.0, response: 0.34 });
+    };
+    wipeHit.addEventListener('pointerup', endDrag);
+    wipeHit.addEventListener('pointercancel', endDrag);
+    wipeHit.addEventListener('dblclick', () => split.setTarget(0.5, { damping: 0.88, response: 0.34 }));
+    wipeHit.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') split.setTarget(Math.max(0.05, split.target - 0.08));
+      if (e.key === 'ArrowRight') split.setTarget(Math.min(0.95, split.target + 0.08));
+    });
+
+    // Segmented Mode Tabs
+    const segTrack = document.getElementById('demoSeg');
+    const segThumb = document.getElementById('demoSegThumb');
+    const segBtns = Array.from(segTrack.querySelectorAll('.seg-btn'));
+    function syncSeg(btn, instant = false) {
+      segBtns.forEach(b => {
+        const on = b === btn;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-selected', String(on));
+      });
+      if (instant) segThumb.style.transition = 'none';
+      segThumb.style.transform = `translate3d(${btn.offsetLeft}px,0,0)`;
+      segThumb.style.width = `${btn.offsetWidth}px`;
+      if (instant) { void segThumb.offsetWidth; segThumb.style.transition = ''; }
+    }
+    segBtns.forEach(btn => {
+      btn.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        const m = COMPARE_MODES[btn.dataset.mode];
+        if (!m) return;
+        syncSeg(btn, false);
+        imgBefore.src = m.before;
+        imgAfter.src = m.after;
+        lblLeft.textContent = m.left;
+        lblRight.textContent = m.right;
+        compareCaption.textContent = m.caption;
+      });
+    });
+
+    // Display-synced loop
+    let lastT = performance.now();
+    function tick(now) {
+      const dt = Math.min((now - lastT) / 1000, 0.05);
+      lastT = now;
+      if (!dragging && !split.resting) paintSplit(split.step(dt));
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+    window.addEventListener('resize', () => {
+      paintSplit(split.value);
+      const act = segBtns.find(b => b.classList.contains('active')) || segBtns[0];
+      syncSeg(act, true);
+    });
+    window.addEventListener('load', () => {
+      paintSplit(0.5);
+      syncSeg(segBtns[0], true);
+    });
+
+    // =========================================================================
+    // 3. Copy xattr Command & Live GitHub Latest Release DMG Binding
+    // =========================================================================
+    const btnCopyCmd = document.getElementById('btnCopyCmd');
+    btnCopyCmd.addEventListener('pointerdown', async () => {
+      const txt = document.getElementById('fixCmd').textContent;
+      try {
+        await navigator.clipboard.writeText(txt);
+        btnCopyCmd.textContent = '已复制 ✓';
+        setTimeout(() => { btnCopyCmd.textContent = '复制'; }, 1800);
+      } catch {}
+    });
+
+    // Automatically resolve latest DMG asset from public GitHub Releases
+    fetch('https://api.github.com/repos/tanzhijir-04/cine-mlx/releases/latest', {
+      headers: { Accept: 'application/vnd.github+json' },
+    })
+      .then(r => r.ok ? r.json() : null)
+      .then(rel => {
+        if (!rel || !rel.assets) return;
+        const dmg = rel.assets.find(a => a.name.toLowerCase().endsWith('.dmg'));
+        if (dmg && dmg.browser_download_url) {
+          document.getElementById('heroDlBtn').href = dmg.browser_download_url;
+          document.getElementById('navDlBtn').href = dmg.browser_download_url;
+          const mb = Math.round(dmg.size / (1024 * 1024));
+          document.getElementById('heroDlSub').textContent = `Apple Silicon · ${rel.tag_name} (${mb} MB)`;
+        }
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>
