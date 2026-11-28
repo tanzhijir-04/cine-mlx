@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/cine-cli", "apps/desktop/src-tauri"]
+resolver = "2"

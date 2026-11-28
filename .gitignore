@@ -1,0 +1,29 @@
+# Rust build outputs
+/target/
+**/target/
+
+# macOS app bundle & OS metadata
+Cine-Upscale.app/
+.DS_Store
+*.swp
+
+# Python / uv virtual environments & caches
+engine/.venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+
+# Generated sample videos & intermediate chunk caches
+samples/
+.cine_cache/
+**/.cine_cache/
+
+# Downloaded model weights (stored in ~/.cache/cine-upscale/models, never commit weights)
+*.safetensors
+*.safetensors.part
+*.pth
+*.onnx
+
+# Editor / IDE
+.vscode/
+.idea/

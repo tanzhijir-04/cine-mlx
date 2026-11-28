@@ -1,0 +1,153 @@
+mod models;
+mod monitor;
+mod native_bridge;
+
+use models::{DownloadManager, ModelInfo, delete_model_weights, list_model_catalog, model_weight_path};
+use monitor::{ResourceMonitor, ResourceSnapshot};
+use native_bridge::{
+    ExportRequest, MediaMetadata, clear_cache, execute_native_export, probe_media_file,
+    request_cancel, set_paused,
+};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, State};
+
+struct AppState {
+    downloads: Arc<DownloadManager>,
+    monitor: Arc<ResourceMonitor>,
+}
+
+#[tauri::command]
+fn get_system_resources(state: State<'_, AppState>) -> ResourceSnapshot {
+    state.monitor.snapshot(state.downloads.active_count())
+}
+
+#[tauri::command]
+fn clear_mlx_cache() -> Result<(), String> {
+    clear_cache();
+    Ok(())
+}
+
+#[tauri::command]
+fn list_models() -> Vec<ModelInfo> {
+    list_model_catalog()
+}
+
+#[tauri::command]
+async fn download_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+    threads: Option<usize>,
+) -> Result<String, String> {
+    let mgr = state.downloads.clone();
+    let n_threads = threads.unwrap_or(8).clamp(1, 16);
+    mgr.download_multithreaded(app, model_id, n_threads)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_model_download(state: State<'_, AppState>, model_id: String) -> Result<(), String> {
+    state.downloads.cancel(&model_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_model(model_id: String) -> Result<(), String> {
+    delete_model_weights(&model_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn probe_media(path: String) -> Result<MediaMetadata, String> {
+    probe_media_file(Path::new(&path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_sample_video_path() -> Option<String> {
+    let candidates = [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../samples/test_480p_24fps_rec709.mp4"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../samples/test_1s_480p.mp4"),
+    ];
+    for c in candidates {
+        if c.exists() {
+            if let Ok(abs) = c.canonicalize() {
+                return Some(abs.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+async fn start_export(app: AppHandle, mut req: ExportRequest) -> Result<(), String> {
+    if req.weights_path.is_none() && req.model_id != "metal-fast" {
+        let p = model_weight_path(&req.model_id);
+        if p.exists() {
+            req.weights_path = Some(p.to_string_lossy().into_owned());
+        } else {
+            // Fallback to general x4v3 if installed and compatible
+            let fallback = model_weight_path("realesrgan-general-x4v3");
+            if fallback.exists() && req.model_id.starts_with("realesrgan") {
+                req.weights_path = Some(fallback.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = execute_native_export(app_clone.clone(), req);
+        let _ = app_clone.emit("export-finished", res);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn pause_export(paused: bool) -> Result<(), String> {
+    set_paused(paused);
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_export() -> Result<(), String> {
+    request_cancel();
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_in_finder(path: String) -> Result<(), String> {
+    Command::new("open")
+        .args(["-R", &path])
+        .spawn()
+        .map_err(|e| format!("无法打开访达：{e}"))?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let state = AppState {
+        downloads: Arc::new(DownloadManager::new()),
+        monitor: Arc::new(ResourceMonitor::new()),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            get_system_resources,
+            clear_mlx_cache,
+            list_models,
+            download_model,
+            cancel_model_download,
+            delete_model,
+            probe_media,
+            get_sample_video_path,
+            start_export,
+            pause_export,
+            cancel_export,
+            reveal_in_finder,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Cine-Upscale desktop app");
+}
