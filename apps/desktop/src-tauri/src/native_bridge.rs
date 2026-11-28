@@ -25,15 +25,26 @@ struct CineEnhanceParams {
     input_path: *const c_char,
     output_path: *const c_char,
     weights_path: *const c_char,
+    itm_weights_path: *const c_char,
     shader_path: *const c_char,
     target_width: u32,
     target_height: u32,
     target_fps: f64,
+    enable_vsr: i32,
+    enable_vfi: i32,
+    enable_color: i32,
     color_space: i32,
+    itm_mode: i32,
+    itm_peak_mult: f32,
     itm_strength: f32,
     grain: f32,
+    container: i32,
     codec: i32,
+    chroma_422: i32,
     quality: u32,
+    bitrate_kbps: u32,
+    keyframe_interval: u32,
+    audio_mode: i32,
     use_realesrgan: i32,
     batch_size: u32,
     tile_size: u32,
@@ -49,6 +60,7 @@ struct CineEnhanceResult {
     cancelled: i32,
     vsr_used: [c_char; 64],
     vfi_used: [c_char; 64],
+    itm_used: [c_char; 64],
     error_msg: [c_char; 512],
 }
 
@@ -56,11 +68,16 @@ struct CineEnhanceResult {
 struct CinePreviewParams {
     input_path: *const c_char,
     weights_path: *const c_char,
+    itm_weights_path: *const c_char,
     shader_path: *const c_char,
     time_sec: f64,
     preview_max_width: u32,
+    enable_vsr: i32,
+    enable_color: i32,
     color_space: i32,
     view_mode: i32,
+    itm_mode: i32,
+    itm_peak_mult: f32,
     itm_strength: f32,
     grain: f32,
     use_realesrgan: i32,
@@ -74,7 +91,9 @@ struct CinePreviewResult {
     sr_height: u32,
     elapsed_ms: f64,
     cache_hit: i32,
+    ai_peak_ev: f32,
     vsr_used: [c_char; 64],
+    itm_used: [c_char; 64],
     error_msg: [c_char; 512],
     rgba_before: *mut u8,
     rgba_after: *mut u8,
@@ -326,12 +345,33 @@ pub fn resolve_resolution(src_w: u32, src_h: u32, preset: &str) -> (u32, u32) {
     (tw, th)
 }
 
+pub fn itm_mode_to_id(mode: &str) -> i32 {
+    match mode.to_lowercase().as_str() {
+        "gmnet-fast" | "ai-fast" => 1,
+        "gmnet-fine" | "ai-fine" => 2,
+        _ => 0,
+    }
+}
+
+pub fn itm_peak_for_model(model_id: &str) -> f32 {
+    if model_id.contains("cinema") || model_id.contains("synthetic") {
+        8.0
+    } else {
+        5.0
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PreviewRequest {
     pub input_path: String,
     pub time_sec: f64,
+    pub enable_vsr: Option<bool>,
+    pub enable_color: Option<bool>,
     pub model_id: String,
     pub weights_path: Option<String>,
+    pub itm_engine: Option<String>,        // "metal" | "gmnet-fast" | "gmnet-fine"
+    pub itm_model_id: Option<String>,      // "gmnet-realworld" | "gmnet-cinema"
+    pub itm_weights_path: Option<String>,
     pub color_space: String,
     pub view_mode: String, // "raw" | "lut"
     pub highlight: f32,
@@ -347,7 +387,9 @@ struct PreviewHeaderJson {
     sr_height: u32,
     elapsed_ms: f64,
     cache_hit: bool,
+    ai_peak_ev: f32,
     vsr_used: String,
+    itm_used: String,
 }
 
 /// Returns a single binary payload directly over Tauri IPC (zero disk I/O, zero asset-protocol caching):
@@ -363,9 +405,15 @@ pub fn execute_native_preview_binary(req: PreviewRequest) -> Result<Vec<u8>> {
         .weights_path
         .as_ref()
         .and_then(|p| CString::new(p.as_bytes()).ok());
+    let c_itm_weights = req
+        .itm_weights_path
+        .as_ref()
+        .and_then(|p| CString::new(p.as_bytes()).ok());
 
     let is_fast_scrub = req.fast_scrub.unwrap_or(false);
-    let use_realesrgan = if is_fast_scrub || req.model_id == "metal-fast" {
+    let enable_vsr = req.enable_vsr.unwrap_or(true);
+    let enable_color = req.enable_color.unwrap_or(true);
+    let use_realesrgan = if !enable_vsr || is_fast_scrub || req.model_id == "metal-fast" {
         0
     } else if req.weights_path.as_ref().is_some_and(|p| Path::new(p).exists()) {
         1
@@ -373,16 +421,31 @@ pub fn execute_native_preview_binary(req: PreviewRequest) -> Result<Vec<u8>> {
         0
     };
 
+    let itm_engine_str = req.itm_engine.as_deref().unwrap_or("gmnet-fast");
+    let itm_model_str = req.itm_model_id.as_deref().unwrap_or("gmnet-realworld");
+    let itm_mode = if is_fast_scrub || !enable_color {
+        0
+    } else {
+        itm_mode_to_id(itm_engine_str)
+    };
+
     let c_params = CinePreviewParams {
         input_path: c_in.as_ptr(),
         weights_path: c_weights
             .as_ref()
             .map_or(std::ptr::null(), |s| s.as_ptr()),
+        itm_weights_path: c_itm_weights
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr()),
         shader_path: c_shader.as_ptr(),
         time_sec: req.time_sec.max(0.0),
         preview_max_width: if is_fast_scrub { 768 } else { 1440 },
+        enable_vsr: if enable_vsr { 1 } else { 0 },
+        enable_color: if enable_color { 1 } else { 0 },
         color_space: color_space_to_id(&req.color_space),
         view_mode: if req.view_mode == "raw" { 0 } else { 1 },
+        itm_mode,
+        itm_peak_mult: itm_peak_for_model(itm_model_str),
         itm_strength: (req.highlight / 100.0).clamp(0.0, 1.0),
         grain: (req.grain / 100.0).clamp(0.0, 1.0),
         use_realesrgan,
@@ -395,7 +458,9 @@ pub fn execute_native_preview_binary(req: PreviewRequest) -> Result<Vec<u8>> {
         sr_height: 0,
         elapsed_ms: 0.0,
         cache_hit: 0,
+        ai_peak_ev: 0.0,
         vsr_used: [0; 64],
+        itm_used: [0; 64],
         error_msg: [0; 512],
         rgba_before: std::ptr::null_mut(),
         rgba_after: std::ptr::null_mut(),
@@ -416,7 +481,9 @@ pub fn execute_native_preview_binary(req: PreviewRequest) -> Result<Vec<u8>> {
         sr_height: raw.sr_height,
         elapsed_ms: raw.elapsed_ms,
         cache_hit: raw.cache_hit != 0,
+        ai_peak_ev: raw.ai_peak_ev,
         vsr_used: cstr_buf(&raw.vsr_used),
+        itm_used: cstr_buf(&raw.itm_used),
     };
     let json_bytes = serde_json::to_vec(&hdr)?;
     let total_len = 4 + json_bytes.len() + raw.rgba_bytes * 2;
@@ -437,15 +504,26 @@ pub fn execute_native_preview_binary(req: PreviewRequest) -> Result<Vec<u8>> {
 pub struct ExportRequest {
     pub input_path: String,
     pub output_path: String,
+    pub enable_vsr: Option<bool>,
+    pub enable_vfi: Option<bool>,
+    pub enable_color: Option<bool>,
     pub resolution: String,
     pub target_fps: f64,
     pub model_id: String,
     pub weights_path: Option<String>,
+    pub itm_engine: Option<String>,
+    pub itm_model_id: Option<String>,
+    pub itm_weights_path: Option<String>,
     pub color_space: String,
     pub highlight: f32,
     pub grain: f32,
-    pub format: String,
+    pub container: Option<String>,         // "mov" | "mp4"
+    pub format: String,                    // "hevc" | "prores-lt" | "prores-422" | "prores" | "h264"
+    pub chroma: Option<String>,            // "420" | "422"
     pub quality: u32,
+    pub bitrate_mbps: Option<u32>,         // 0 or None = Auto Quality
+    pub keyframe_sec: Option<f32>,         // 0 or None = Auto; e.g. 0.5 / 1.0 / 2.0
+    pub audio_mode: Option<String>,        // "passthrough" | "aac" | "none"
     pub batch_size: Option<u32>,
 }
 
@@ -470,6 +548,7 @@ pub struct ExportCompleteEvent {
     pub avg_fps: f64,
     pub vsr_used: String,
     pub vfi_used: String,
+    pub itm_used: String,
     pub error: Option<String>,
 }
 
@@ -519,6 +598,7 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
         avg_fps: 0.0,
         vsr_used: String::new(),
         vfi_used: String::new(),
+        itm_used: String::new(),
         error: Some(msg),
     };
 
@@ -526,7 +606,14 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
         Ok(m) => m,
         Err(e) => return make_err(e.to_string()),
     };
-    let (target_w, target_h) = resolve_resolution(meta.width, meta.height, &req.resolution);
+    let enable_vsr = req.enable_vsr.unwrap_or(true);
+    let enable_vfi = req.enable_vfi.unwrap_or(true);
+    let enable_color = req.enable_color.unwrap_or(true);
+    let (target_w, target_h) = if enable_vsr {
+        resolve_resolution(meta.width, meta.height, &req.resolution)
+    } else {
+        (round_even(meta.width), round_even(meta.height))
+    };
     let shader_path = match locate_shader_path() {
         Ok(p) => p,
         Err(e) => return make_err(e.to_string()),
@@ -543,16 +630,46 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
         "hevc" | "hevc-10bit" | "hevc-422" => 0,
         "prores-lt" => 1,
         "prores" | "prores-hq" => 2,
+        "prores-422" => 3,
+        "h264" | "avc" => 4,
+        _ => 0,
+    };
+    let container_id = match req.container.as_deref().unwrap_or("mov") {
+        "mp4" => 1,
+        _ => 0,
+    };
+    let chroma_422 = if req.chroma.as_deref() == Some("422") || req.format == "hevc-422" {
+        1
+    } else {
+        0
+    };
+    let audio_mode_id = match req.audio_mode.as_deref().unwrap_or("passthrough") {
+        "aac" => 1,
+        "none" | "mute" => 2,
         _ => 0,
     };
 
-    let use_realesrgan = if req.model_id == "metal-fast" {
+    let eff_fps = if enable_vfi && req.target_fps > 0.5 {
+        req.target_fps
+    } else {
+        meta.fps
+    };
+    let kf_interval = match req.keyframe_sec {
+        Some(sec) if sec > 0.05 => (eff_fps * sec as f64).round().max(1.0) as u32,
+        _ => 0,
+    };
+    let bitrate_kbps = req.bitrate_mbps.unwrap_or(0).saturating_mul(1000);
+
+    let use_realesrgan = if !enable_vsr || req.model_id == "metal-fast" {
         0
     } else if req.weights_path.as_ref().is_some_and(|p| Path::new(p).exists()) {
         1
     } else {
         0
     };
+
+    let itm_engine_str = req.itm_engine.as_deref().unwrap_or("gmnet-fast");
+    let itm_model_str = req.itm_model_id.as_deref().unwrap_or("gmnet-realworld");
 
     let c_in = match CString::new(req.input_path.as_bytes()) {
         Ok(s) => s,
@@ -570,6 +687,10 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
         .weights_path
         .as_ref()
         .and_then(|p| CString::new(p.as_bytes()).ok());
+    let c_itm_weights = req
+        .itm_weights_path
+        .as_ref()
+        .and_then(|p| CString::new(p.as_bytes()).ok());
 
     let c_params = CineEnhanceParams {
         input_path: c_in.as_ptr(),
@@ -577,15 +698,28 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
         weights_path: c_weights
             .as_ref()
             .map_or(std::ptr::null(), |s| s.as_ptr()),
+        itm_weights_path: c_itm_weights
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr()),
         shader_path: c_shader.as_ptr(),
         target_width: target_w,
         target_height: target_h,
         target_fps: req.target_fps,
+        enable_vsr: if enable_vsr { 1 } else { 0 },
+        enable_vfi: if enable_vfi { 1 } else { 0 },
+        enable_color: if enable_color { 1 } else { 0 },
         color_space: color_id,
+        itm_mode: itm_mode_to_id(itm_engine_str),
+        itm_peak_mult: itm_peak_for_model(itm_model_str),
         itm_strength: (req.highlight / 100.0).clamp(0.0, 1.0),
         grain: (req.grain / 100.0).clamp(0.0, 1.0),
+        container: container_id,
         codec: codec_id,
+        chroma_422,
         quality: req.quality.clamp(10, 100),
+        bitrate_kbps,
+        keyframe_interval: kf_interval,
+        audio_mode: audio_mode_id,
         use_realesrgan,
         batch_size: req.batch_size.unwrap_or(4).clamp(1, 8),
         tile_size: 960,
@@ -600,6 +734,7 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
         cancelled: 0,
         vsr_used: [0; 64],
         vfi_used: [0; 64],
+        itm_used: [0; 64],
         error_msg: [0; 512],
     };
 
@@ -627,6 +762,7 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
             avg_fps: res.avg_fps,
             vsr_used: cstr_buf(&res.vsr_used),
             vfi_used: cstr_buf(&res.vfi_used),
+            itm_used: cstr_buf(&res.itm_used),
             error: None,
         };
     }
@@ -655,6 +791,7 @@ pub fn execute_native_export(app: AppHandle, req: ExportRequest) -> ExportComple
         avg_fps: res.avg_fps,
         vsr_used: cstr_buf(&res.vsr_used),
         vfi_used: cstr_buf(&res.vfi_used),
+        itm_used: cstr_buf(&res.itm_used),
         error: None,
     }
 }

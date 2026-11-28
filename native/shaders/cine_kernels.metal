@@ -323,7 +323,10 @@ struct FusedPostParams {
     float fast_detail;
     uint frame_seed;
     uint chroma_sub_y;
-    int view_mode; // Preview only: 0=raw Log/PQ, 1=display-mapped HDR/LUT preview
+    int view_mode;       // Preview only: 0=raw Log/PQ, 1=display-mapped HDR/LUT preview
+    int use_ai_gainmap;  // 0=Metal spatial illumination map, 1=MLX GMNet AI Gain Map
+    float ai_log2_peak;  // log2(5.0) = 2.3219 for realworld 1015-nit; log2(8.0) = 3.0 for cinema 800-nit
+    int bit_depth_8;     // 0=10-bit P010/P210 output, 1=8-bit NV12 output (for H.264)
 };
 
 inline float4 catmull_rom_w(float t) {
@@ -439,6 +442,41 @@ inline float3 rec709_to_rec2020(float3 lin) {
     );
 }
 
+inline float sample_ai_gainmap_edge_aware(
+    const device float* qgmMap,
+    const device half* src,
+    uint base,
+    uint iw, uint ih,
+    int sw, int sh,
+    float u, float v,
+    float centerLuma
+) {
+    float fx = clamp(u * float(iw) - 0.5f, 0.0f, float(iw - 1));
+    float fy = clamp(v * float(ih) - 0.5f, 0.0f, float(ih - 1));
+    int x0 = int(round(fx));
+    int y0 = int(round(fy));
+    // 3x3 Joint Bilateral Upsample guided by high-res luminance to keep razor-sharp highlight edges (zero halo!)
+    float sum_g = 0.0f;
+    float sum_w = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int gy = clamp(y0 + dy, 0, int(ih) - 1);
+        int sy = clamp(int(round(((float(gy) + 0.5f) / float(ih)) * float(sh) - 0.5f)), 0, sh - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            int gx = clamp(x0 + dx, 0, int(iw) - 1);
+            int sx = clamp(int(round(((float(gx) + 0.5f) / float(iw)) * float(sw) - 0.5f)), 0, sw - 1);
+            float gval = qgmMap[uint(gy) * iw + uint(gx)];
+            float3 nrgb = load_src_rgb(src, base, sx, sy, sw, sh);
+            float nluma = 0.2126f * nrgb.r + 0.7152f * nrgb.g + 0.0722f * nrgb.b;
+            float dist2 = float((float(gx) - fx) * (float(gx) - fx) + (float(gy) - fy) * (float(gy) - fy));
+            float ldiff = nluma - centerLuma;
+            float w = exp(-0.65f * dist2 - 18.0f * ldiff * ldiff);
+            sum_g += gval * w;
+            sum_w += w;
+        }
+    }
+    return sum_w > 1e-5f ? (sum_g / sum_w) : sample_illum_bilinear(qgmMap, iw, ih, u, v);
+}
+
 inline float3 reconstruct_hdr_linear(
     const device half* src,
     const device float* illumMap,
@@ -479,14 +517,37 @@ inline float3 reconstruct_hdr_linear(
     float d0 = (hash_u01(hseed + 1u) - hash_u01(hseed + 2u)) * (0.65f / 255.0f);
     rgb = clamp(rgb + float3(d0), 0.0f, 1.0f);
 
-    float3 lin = rec709_to_linear(rgb);
     float u = (float(px) + 0.5f) / float(p.dst_w);
     float v = (float(py) + 0.5f) / float(p.dst_h);
+    float str = p.itm_strength;
+
+    // ------------------------------------------------------------------------
+    // PATH A: REAL AI NEURAL ITM (ICLR 2025 GMNet BF16 Gain Map -> Linear HDR)
+    // ------------------------------------------------------------------------
+    if (p.use_ai_gainmap != 0) {
+        float centerLuma = 0.2126f * rgb.r + 0.7152f * rgb.g + 0.0722f * rgb.b;
+        float qgm = sample_ai_gainmap_edge_aware(
+            illumMap, src, p.batch_offset_elems, p.illum_w, p.illum_h, sw, sh, u, v, centerLuma
+        );
+        // Official GMNet physical formula: Linear_HDR = (SDR ^ 2.2) * 2^(qgm * log2(peak) * strength)
+        float3 sdr_lin = pow(max(rgb, float3(0.0f)), float3(2.2f));
+        float gain = exp2(clamp(qgm, 0.0f, 1.0f) * p.ai_log2_peak * str);
+        float3 hdr = sdr_lin * gain;
+        // Subtle natural gamut headroom preservation for bright speculars
+        float hy = 0.2126f * hdr.r + 0.7152f * hdr.g + 0.0722f * hdr.b;
+        float spec_desat = clamp((hy - 3.2f) / 6.0f, 0.0f, 0.18f);
+        hdr = mix(hdr, float3(hy), spec_desat);
+        return max(hdr, float3(0.0f));
+    }
+
+    // ------------------------------------------------------------------------
+    // PATH B: FAST METAL 2-PASS SPATIAL ILLUMINATION HEURISTIC
+    // ------------------------------------------------------------------------
+    float3 lin = rec709_to_linear(rgb);
     float y_illum = sample_illum_bilinear(illumMap, p.illum_w, p.illum_h, u, v);
 
     float y = 0.2126f * lin.r + 0.7152f * lin.g + 0.0722f * lin.b;
     float y_safe = max(y, 1e-6f);
-    float str = p.itm_strength;
 
     // 1. Spatial Local Contrast & Dehaze Separation
     float local_ratio = (y + 0.035f) / (y_illum + 0.035f);
@@ -571,12 +632,20 @@ inline float3 rgb_to_ycbcr(float3 rgb, bool use_bt2020) {
     return float3(y, cb, cr);
 }
 
-inline float pack_p010_y(float y) {
+inline float pack_luma(float y, int bit_depth_8) {
+    if (bit_depth_8 != 0) {
+        return clamp(round(16.0f + 219.0f * y), 16.0f, 235.0f) / 255.0f;
+    }
     uint y10 = uint(clamp(round(64.0f + 876.0f * y), 64.0f, 940.0f));
     return float(y10 << 6u) / 65535.0f;
 }
 
-inline float2 pack_p010_uv(float cb, float cr) {
+inline float2 pack_chroma(float cb, float cr, int bit_depth_8) {
+    if (bit_depth_8 != 0) {
+        float cb8 = clamp(round(128.0f + 224.0f * cb), 16.0f, 240.0f) / 255.0f;
+        float cr8 = clamp(round(128.0f + 224.0f * cr), 16.0f, 240.0f) / 255.0f;
+        return float2(cb8, cr8);
+    }
     uint cb10 = uint(clamp(round(512.0f + 896.0f * cb), 64.0f, 960.0f));
     uint cr10 = uint(clamp(round(512.0f + 896.0f * cr), 64.0f, 960.0f));
     return float2(float(cb10 << 6u) / 65535.0f, float(cr10 << 6u) / 65535.0f);
@@ -603,8 +672,8 @@ kernel void fused_resize_itm_log_yuv10(
     float3 ycc00 = rgb_to_ycbcr(rgb00, use_bt2020);
     float3 ycc10 = rgb_to_ycbcr(rgb10, use_bt2020);
 
-    yTex.write(float4(pack_p010_y(ycc00.x), 0.0f, 0.0f, 1.0f), uint2(x0, y0));
-    yTex.write(float4(pack_p010_y(ycc10.x), 0.0f, 0.0f, 1.0f), uint2(x0 + 1u, y0));
+    yTex.write(float4(pack_luma(ycc00.x, p.bit_depth_8), 0.0f, 0.0f, 1.0f), uint2(x0, y0));
+    yTex.write(float4(pack_luma(ycc10.x, p.bit_depth_8), 0.0f, 0.0f, 1.0f), uint2(x0 + 1u, y0));
 
     float2 cbcr;
     if (p.chroma_sub_y == 2u) {
@@ -613,14 +682,14 @@ kernel void fused_resize_itm_log_yuv10(
         float3 rgb11 = apply_output_encoding(reconstruct_hdr_linear(srcBuf, illumMap, p, min(x0 + 1u, p.dst_w - 1u), y1), p, x0 + 1u, y1, false);
         float3 ycc01 = rgb_to_ycbcr(rgb01, use_bt2020);
         float3 ycc11 = rgb_to_ycbcr(rgb11, use_bt2020);
-        yTex.write(float4(pack_p010_y(ycc01.x), 0.0f, 0.0f, 1.0f), uint2(x0, y1));
-        yTex.write(float4(pack_p010_y(ycc11.x), 0.0f, 0.0f, 1.0f), uint2(x0 + 1u, y1));
+        yTex.write(float4(pack_luma(ycc01.x, p.bit_depth_8), 0.0f, 0.0f, 1.0f), uint2(x0, y1));
+        yTex.write(float4(pack_luma(ycc11.x, p.bit_depth_8), 0.0f, 0.0f, 1.0f), uint2(x0 + 1u, y1));
         cbcr = 0.25f * (ycc00.yz + ycc10.yz + ycc01.yz + ycc11.yz);
     } else {
         cbcr = 0.5f * (ycc00.yz + ycc10.yz);
     }
 
-    float2 packed_uv = pack_p010_uv(cbcr.x, cbcr.y);
+    float2 packed_uv = pack_chroma(cbcr.x, cbcr.y, p.bit_depth_8);
     uvTex.write(float4(packed_uv.x, packed_uv.y, 0.0f, 1.0f), cid);
 }
 

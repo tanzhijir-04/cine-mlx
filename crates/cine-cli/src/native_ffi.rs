@@ -19,15 +19,26 @@ struct CineEnhanceParams {
     input_path: *const c_char,
     output_path: *const c_char,
     weights_path: *const c_char,
+    itm_weights_path: *const c_char,
     shader_path: *const c_char,
     target_width: u32,
     target_height: u32,
     target_fps: f64,
+    enable_vsr: i32,
+    enable_vfi: i32,
+    enable_color: i32,
     color_space: i32,
+    itm_mode: i32,
+    itm_peak_mult: f32,
     itm_strength: f32,
     grain: f32,
+    container: i32,
     codec: i32,
+    chroma_422: i32,
     quality: u32,
+    bitrate_kbps: u32,
+    keyframe_interval: u32,
+    audio_mode: i32,
     use_realesrgan: i32,
     batch_size: u32,
     tile_size: u32,
@@ -43,6 +54,7 @@ struct CineEnhanceResult {
     cancelled: i32,
     vsr_used: [c_char; 64],
     vfi_used: [c_char; 64],
+    itm_used: [c_char; 64],
     error_msg: [c_char; 512],
 }
 
@@ -220,21 +232,48 @@ pub fn run_native_enhance(opts: &EnhanceOptions, batch_size: u32) -> Result<()> 
         .map(|p| CString::new(p.to_string_lossy().as_bytes()))
         .transpose()?;
 
+    let gmnet_path = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".cache/cine-upscale/models/gmnet-realworld/model.safetensors"))
+        .filter(|p| p.exists());
+    let c_itm_weights = gmnet_path
+        .as_ref()
+        .map(|p| CString::new(p.to_string_lossy().as_bytes()))
+        .transpose()?;
+
+    let is_mp4 = opts
+        .output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+
     let c_params = CineEnhanceParams {
         input_path: c_in.as_ptr(),
         output_path: c_out.as_ptr(),
         weights_path: c_weights
             .as_ref()
             .map_or(std::ptr::null(), |s| s.as_ptr()),
+        itm_weights_path: c_itm_weights
+            .as_ref()
+            .map_or(std::ptr::null(), |s| s.as_ptr()),
         shader_path: c_shader.as_ptr(),
         target_width: target_w,
         target_height: target_h,
         target_fps,
+        enable_vsr: 1,
+        enable_vfi: if opts.fps_mult > 1 { 1 } else { 0 },
+        enable_color: if color_id == 4 && opts.itm_strength <= 0.001 { 0 } else { 1 },
         color_space: color_id,
+        itm_mode: if c_itm_weights.is_some() { 1 } else { 0 },
+        itm_peak_mult: 5.0,
         itm_strength: opts.itm_strength,
         grain: opts.grain,
+        container: if is_mp4 { 1 } else { 0 },
         codec: codec_id,
+        chroma_422: 0,
         quality: opts.quality,
+        bitrate_kbps: 0,
+        keyframe_interval: 0,
+        audio_mode: 0,
         use_realesrgan,
         batch_size,
         tile_size: opts.tile_size,
@@ -249,6 +288,7 @@ pub fn run_native_enhance(opts: &EnhanceOptions, batch_size: u32) -> Result<()> 
         cancelled: 0,
         vsr_used: [0; 64],
         vfi_used: [0; 64],
+        itm_used: [0; 64],
         error_msg: [0; 512],
     };
 
@@ -266,9 +306,10 @@ pub fn run_native_enhance(opts: &EnhanceOptions, batch_size: u32) -> Result<()> 
         res.elapsed_sec, res.avg_fps, res.peak_mlx_mem_mb
     );
     println!(
-        "Stages: VFI={} | VSR={}",
+        "Stages: VFI={} | VSR={} | ITM={}",
         cstr_buf(&res.vfi_used),
-        cstr_buf(&res.vsr_used)
+        cstr_buf(&res.vsr_used),
+        cstr_buf(&res.itm_used)
     );
     println!(
         "Output: {} ({}x{} @ {:.2}fps, {}, {})",

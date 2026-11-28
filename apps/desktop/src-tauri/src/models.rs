@@ -386,8 +386,28 @@ pub fn models_root_dir() -> PathBuf {
 }
 
 pub fn model_weight_path(model_id: &str) -> PathBuf {
+    // 1. Check bundled weights inside Cine-Upscale.app/Contents/Resources/models/<id>/model.safetensors
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(macos_dir) = exe.parent() {
+            let bundled = macos_dir
+                .join("../Resources/models")
+                .join(model_id)
+                .join("model.safetensors");
+            if bundled.exists() {
+                return bundled;
+            }
+        }
+    }
+    // 2. Check development workspace native/models/<id>/model.safetensors
+    let dev_bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../native/models")
+        .join(model_id)
+        .join("model.safetensors");
+    if dev_bundled.exists() {
+        return dev_bundled;
+    }
+    // 3. Default user cache dir (~/.cache/cine-upscale/models)
     let root = models_root_dir();
-    // Keep backwards compatibility with already-downloaded realesrgan weights
     if model_id == "realesrgan-general-x4v3" {
         return root.join("realesrgan/model.safetensors");
     }
@@ -395,8 +415,12 @@ pub fn model_weight_path(model_id: &str) -> PathBuf {
 }
 
 pub fn delete_model_weights(model_id: &str) -> Result<()> {
-    if model_id == "metal-fast" {
-        bail!("原生极速锐化是内置引擎，无需删除");
+    if model_id == "metal-fast"
+        || model_id == "metal-pyramid4-vfi"
+        || model_id == "gmnet-realworld"
+        || model_id == "gmnet-cinema"
+    {
+        bail!("这是软件内置核心引擎权重，无需删除");
     }
     let p = model_weight_path(model_id);
     if p.exists() {
@@ -408,6 +432,38 @@ pub fn delete_model_weights(model_id: &str) -> Result<()> {
 /// Curated Apple Silicon MLX model catalog with UX Writer Chinese copy
 pub fn list_model_catalog() -> Vec<ModelInfo> {
     let specs: Vec<(&str, &str, &str, &str, &str, &str, &str, &str, &str, u64, bool, bool, Option<&str>, &str)> = vec![
+        (
+            "gmnet-realworld",
+            "GMNet 实拍高光重建 (1015 nit)",
+            "GMNet 实拍",
+            "itm",
+            "色彩与 HDR",
+            "ICLR 2025 · 内置 BF16",
+            "AI 语义识别画面中的真实光源与反光，精准拓展 +2.3 档线性动态范围而不毁肤色。",
+            "专攻 Rec.709 转 Apple Log / DWG / HDR10，适合手机直出、微单实拍与室内外大光比。",
+            "3.9 MB",
+            3_850_000,
+            true,
+            true,
+            None,
+            "qtlark/GMNet (ICLR 2025 · Realworld BF16)",
+        ),
+        (
+            "gmnet-cinema",
+            "GMNet 电影高光重建 (800 nit)",
+            "GMNet 电影",
+            "itm",
+            "色彩与 HDR",
+            "ICLR 2025 · 内置 BF16",
+            "基于 HDR 电影母版数据训练，提供最高 +3.0 档柔和胶片高光滚降。",
+            "适合影视片花、逆光晚霞、霓虹夜景，导入达芬奇压高光时保留通透质感。",
+            "3.9 MB",
+            3_850_000,
+            true,
+            true,
+            None,
+            "qtlark/GMNet (ICLR 2025 · Synthetic Cinema BF16)",
+        ),
         (
             "realesrgan-general-x4v3",
             "Real-ESRGAN 通用超分",
@@ -489,14 +545,30 @@ pub fn list_model_catalog() -> Vec<ModelInfo> {
             "mlx-community/Real-ESRGAN-x4plus-anime-6B",
         ),
         (
-            "rife-4.25",
-            "RIFE 4.25 智能补帧",
-            "智能补帧",
+            "metal-pyramid4-vfi",
+            "原生 4 层双向光流补帧",
+            "4 层光流",
             "vfi",
             "流畅补帧",
-            "高帧率专用",
-            "追踪画面中物体的运动轨迹生成自然中间帧，让 60/120 帧更丝滑。",
-            "配合任意目标帧率使用，镜头切换时会自动跳过，减少重影。",
+            "内置 · 50+ fps",
+            "通过 4 层图像金字塔追踪高速运动，配合前后向遮挡检测与镜头切变跳过，减少拖影。",
+            "纯 Apple Metal GPU 零拷贝实时计算，支持 1–240 fps 任意目标帧率，无需额外下载。",
+            "内置",
+            0,
+            true,
+            true,
+            None,
+            "Apple Metal Native Pyramid-4 Flow",
+        ),
+        (
+            "rife-4.25",
+            "RIFE 4.25 神经补帧",
+            "RIFE 4.25",
+            "vfi",
+            "流畅补帧",
+            "CLI / 实验权重",
+            "神经网络光流补帧权重，目前供命令行 Python MLX 引擎使用；桌面零拷贝导出将自动由内置 4 层光流接管。",
+            "桌面端原生 C++ 推理适配中，日常使用推荐直接选用内置「原生 4 层双向光流补帧」。",
             "22 MB",
             22_500_000,
             false,
@@ -526,7 +598,8 @@ pub fn list_model_catalog() -> Vec<ModelInfo> {
                 repo_id,
             )| {
                 let path = model_weight_path(id);
-                let installed = builtin || (path.exists() && path.metadata().map(|m| m.len() > 1024).unwrap_or(false));
+                let has_file = path.exists() && path.metadata().map(|m| m.len() > 1024).unwrap_or(false);
+                let installed = builtin || has_file;
                 ModelInfo {
                     id: id.to_string(),
                     name: name.to_string(),
@@ -541,7 +614,7 @@ pub fn list_model_catalog() -> Vec<ModelInfo> {
                     builtin,
                     installed,
                     native_accel,
-                    local_path: if !builtin && installed {
+                    local_path: if has_file {
                         Some(path.to_string_lossy().into_owned())
                     } else {
                         None

@@ -100,8 +100,8 @@
   <g transform="translate(58, 138)" filter="url(#softShadow)">
     <rect width="344" height="72" rx="12" fill="url(#cardGrad)" stroke="rgba(255,255,255,0.1)"/>
     <rect x="0" y="14" width="3.5" height="44" rx="2" fill="url(#blueAccent)"/>
-    <text x="18" y="29" class="f-sans" font-size="14" font-weight="600" fill="#f2f5fa">桌面工作台 (WebView 离线前端)</text>
-    <text x="18" y="51" class="f-sans" font-size="11.5" fill="#9aa7c0">分屏对比 · 200% 细节放大 · 波形示波器 · 任意帧率输入</text>
+    <text x="18" y="29" class="f-sans" font-size="14" font-weight="600" fill="#f2f5fa">桌面工作台 + 达芬奇交付面板</text>
+    <text x="18" y="51" class="f-sans" font-size="11.5" fill="#9aa7c0">三大模块独立开关 · 交付预设 · 分屏/波形 · 静默热更新</text>
   </g>
 
   <!-- Card 1B -->
@@ -153,10 +153,10 @@
     <rect x="14" y="14" width="26" height="20" rx="6" fill="rgba(10,132,255,0.2)"/>
     <text x="27" y="28" text-anchor="middle" class="f-mono" font-size="11" font-weight="700" fill="#38a6ff">02</text>
     <text x="48" y="29" class="f-sans" font-size="14" font-weight="700" fill="#f5f7fa">GPU 任意帧率补帧</text>
-    <text x="14" y="54" class="f-mono" font-size="11" fill="#7bc4ff">Metal Kernel #2 · LK Flow</text>
+    <text x="14" y="54" class="f-mono" font-size="11" fill="#7bc4ff">Metal 4-Level Pyramid Flow</text>
     <line x1="14" y1="66" x2="220" y2="66" stroke="rgba(255,255,255,0.08)"/>
     <text x="14" y="88" class="f-sans" font-size="11.5" fill="#c7d0e2">• 支持 30/50/60/90/120 &amp; 自定义</text>
-    <text x="14" y="109" class="f-sans" font-size="11.5" fill="#c7d0e2">• 2 尺度稠密光流 + 遮挡融合</text>
+    <text x="14" y="109" class="f-sans" font-size="11.5" fill="#c7d0e2">• 4 层金字塔双向光流 + 遮挡掩码</text>
     <text x="14" y="130" class="f-sans" font-size="11.5" fill="#c7d0e2">• 硬切转场自动跳过，避免鬼影</text>
     <rect x="14" y="144" width="132" height="18" rx="9" fill="rgba(10,132,255,0.14)"/>
     <text x="80" y="156" text-anchor="middle" class="f-mono" font-size="10" fill="#8cc8ff">环形批队列 Batch 1~4</text>
@@ -188,14 +188,14 @@
     <rect width="246" height="172" rx="13" fill="url(#cardGrad)" stroke="rgba(255,159,10,0.42)"/>
     <rect x="14" y="14" width="26" height="20" rx="6" fill="rgba(255,159,10,0.2)"/>
     <text x="27" y="28" text-anchor="middle" class="f-mono" font-size="11" font-weight="700" fill="#ff9f0a">04</text>
-    <text x="48" y="29" class="f-sans" font-size="14" font-weight="700" fill="#f5f7fa">空间 HDR/Log + 硬编</text>
-    <text x="14" y="54" class="f-mono" font-size="11" fill="#ffd27d">Metal #3A/#3B + AVAssetWriter</text>
+    <text x="48" y="29" class="f-sans" font-size="14" font-weight="700" fill="#f5f7fa">GMNet AI 高光 + 硬编</text>
+    <text x="14" y="54" class="f-mono" font-size="11" fill="#ffd27d">GMNet BF16 + Metal + Writer</text>
     <line x1="14" y1="66" x2="232" y2="66" stroke="rgba(255,255,255,0.08)"/>
-    <text x="14" y="88" class="f-sans" font-size="11.5" fill="#c7d0e2">• 2D 光照场 + 1000 nit 高光拓展</text>
-    <text x="14" y="109" class="f-sans" font-size="11.5" fill="#c7d0e2">• PQ / HLG / Apple Log / DWG</text>
-    <text x="14" y="130" class="f-sans" font-size="11.5" fill="#c7d0e2">• 直写 10-bit P010/P210 平面</text>
-    <rect x="14" y="144" width="154" height="18" rx="9" fill="rgba(191,90,242,0.16)"/>
-    <text x="91" y="156" text-anchor="middle" class="f-mono" font-size="10" fill="#dfa5ff">HEVC Main10 / ProRes</text>
+    <text x="14" y="88" class="f-sans" font-size="11.5" fill="#c7d0e2">• GMNet (ICLR 25) 语义 Gain Map</text>
+    <text x="14" y="109" class="f-sans" font-size="11.5" fill="#c7d0e2">• 时域 EMA 防闪 + 双边上采样</text>
+    <text x="14" y="130" class="f-sans" font-size="11.5" fill="#c7d0e2">• Apple Log / DWG / PQ / HLG</text>
+    <rect x="14" y="144" width="184" height="18" rx="9" fill="rgba(191,90,242,0.16)"/>
+    <text x="106" y="156" text-anchor="middle" class="f-mono" font-size="10" fill="#dfa5ff">HEVC 10bit / ProRes / H.264</text>
   </g>
 
   <!-- Auxiliary Parallel Paths inside Layer 2 -->
@@ -235,9 +235,9 @@
 
     <!-- Step 3 -->
     <rect x="450" y="0" width="214" height="76" rx="11" fill="url(#cardGrad)" stroke="rgba(255,159,10,0.4)"/>
-    <text x="557" y="25" text-anchor="middle" class="f-mono" font-size="11" font-weight="700" fill="#ffd27d">FP32 线性高动态光</text>
-    <text x="557" y="45" text-anchor="middle" class="f-sans" font-size="11.5" fill="#e6ecf5">去色带 + 2D 光照 Gain-Map</text>
-    <text x="557" y="63" text-anchor="middle" class="f-mono" font-size="10" fill="#ffd27d">100 nit → 1000 nit HDR</text>
+    <text x="557" y="25" text-anchor="middle" class="f-mono" font-size="11" font-weight="700" fill="#ffd27d">BF16 AI 逆色调映射</text>
+    <text x="557" y="45" text-anchor="middle" class="f-sans" font-size="11.5" fill="#e6ecf5">GMNet 语义 HDR Gain Map</text>
+    <text x="557" y="63" text-anchor="middle" class="f-mono" font-size="10" fill="#ffd27d">最高 +3.0 EV · 1015 nit 线性光</text>
 
     <line x1="664" y1="38" x2="698" y2="38" stroke="#ff9f0a" stroke-width="1.8" marker-end="url(#arrAmber)"/>
 

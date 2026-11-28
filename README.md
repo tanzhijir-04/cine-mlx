@@ -1,16 +1,26 @@
 # Cine-MLX (Cine-Upscale)
 
-一个跑在 Apple Silicon 本地算力上的视频超分、补帧与 SDR 转 HDR / Log 工具，基于 Rust、Tauri v2、Objective-C++20、Metal 与 MLX C++ 构建。
+<p align="center">
+  <img src="apps/desktop/dist/icon.png" width="88" height="88" alt="Cine-Upscale 图标" />
+</p>
+
+一个跑在 Apple Silicon 本地算力上的 **Rec.709 转 Log / HDR**、视频超分与流畅补帧工具，基于 Rust、Tauri v2、Objective-C++20、Metal 与 Apple MLX C++ 构建。
+
+核心解决一个剪辑老痛点：手机直出、老微单或网下素材都是 8-bit Rec.709，混进达芬奇 / FCPX 的 Log 时间线里一压高光就变死灰、拉一点就出断层。`Cine-MLX` 直接在本地 GPU 里用开源神经网络重建物理高光宽容度，输出带标准 NCLC 标签的 **10-bit Apple Log / DaVinci Wide Gamut / 真 HDR10**，同时把体积控制在 ProRes 的 1/30 左右。
 
 ![Cine-Upscale 界面截图](docs/assets/cine-mlx-ui.jpg)
 
-## 它能做什么
+---
 
-- **视频超分**：内置 `SRVGGNetCompact` 与 23 层 / 6 层 `RRDBNet` 原生 C++ MLX 推理，支持 1080p、2K、4K、6K 输出，也提供纯 Metal 的快速锐化放大档位。
-- **任意目标帧率补帧**：提供 30、50、60、90、120 fps 预设，外加 1–240 fps 任意自定义帧率；遇到镜头硬切时自动跳过插帧，减少转场重影。
-- **SDR 转 HDR10 / HLG / Log**：输出 10-bit Rec.2020 HDR10 (SMPTE ST.2084 PQ)、BT.2100 HLG、Apple Log 或 DaVinci Wide Gamut，默认用 Apple Silicon 硬件 HEVC Main10 编码控制文件体积。
-- **实时 AI 分屏对比**：暂停或拖动进度条时直接调用本地 MLX 神经网络渲染当前帧，支持 `Z` 键 200% 细节放大与 `W` 键亮度波形图；超分张量会缓存到 GPU 统一内存，调 HDR 或色彩参数时在 10ms 内刷新。
-- **多线程模型管理与资源监控**：模型下载支持 4 / 8 / 12 线程 HTTP Range 分片并发；顶部状态栏和性能面板（`M` 键）显示 CPU 各核负载、统一内存与 MLX 显存占用。关闭主窗口时会立即中止任务、清空 MLX/Metal 显存缓存并退出进程，不在后台占内存。
+## 核心功能
+
+- **AI 神经逆色调映射（Rec.709 → Log / HDR）**：原生 C++ MLX (`bfloat16`) 接入开源 **GMNet (ICLR 2025)**，内置「真实实拍 1015 nit」与「电影母版 800 nit」双权重。AI 先在画面里语义识别出真正的光源与高光反光，输出物理 HDR Gain Map，再经 Metal 边缘感知双边上采样、时域 EMA 防频闪与官方曲线转出 **Apple Log / DWG / HDR10 PQ / HLG**，不动暗部噪点也不毁肤色；同时保留纯 Metal 物理算法档供极速批量导出。
+- **三大功能独立开关**：**转 Log / HDR**、**画质超分**、**流畅补帧** 各自独立开关，按需组合。只想纯粹把 709 转为 10-bit Log 时，关掉超分和补帧即可保持原分辨率与原帧率高速直出。
+- **双架构 C++ MLX 超分**：原生加载器自动识别 `SRVGGNetCompact`（`Real-ESRGAN-general-x4v3`、夜景降噪 `WDN`）和 `RRDBNet`（23 层 `x4plus`、6 层 `anime-6B`），支持 1080p / 2K / 4K / 6K 输出，并附带纯 Metal 快速锐化档。
+- **4 层金字塔双向光流补帧**：支持 30 / 50 / 60 / 90 / 120 fps 预设及 1–240 fps 任意帧率，通过 4 层图像金字塔追踪高速运动，配合前后向遮挡检测与镜头硬切跳过减少拖影。
+- **达芬奇风格交付面板**：内置 5 套一键预设（`达芬奇精调` / `FCPX ProRes` / `紧凑 10-bit` / `HDR10 直出` / `SDR 通用`），支持封装格式（`.mov` / `.mp4`）、视频编码（`HEVC 10-bit` / `ProRes 422 / LT / HQ` / `H.264 8-bit`）、色度采样（`4:2:0` / `4:2:2`）、智能画质或限速码率（`8–150 Mbps`）、关键帧间隔及音频直通 / AAC / 静音。
+- **实时 AI 分屏预览 + 资源可控**：暂停或拖时间线时直接用本地 MLX + Metal 渲染当前帧，支持 `Z` 键 200% 放大、`W` 键亮度示波器、`Log 灰片 / 模拟还原` 秒切（GPU 缓存 `< 10ms` 刷新）。顶部状态栏和性能面板（`M` 键）实时显示 CPU、统一内存与 MLX 显存；**关闭主窗口即刻中止任务、清空显存并退出进程**。
+- **静默版本检测与原地热更新**：启动 2.5 秒后在后台静默检测 GitHub Release，发现新版本时给出更新日志与安装包体积，支持一键下载挂载替换并自动重启，也可随时选择「稍后再说」或「跳过此版本」。
 
 ---
 
@@ -21,40 +31,25 @@
 整套渲染管线跑在单个原生进程内，没有外部 FFmpeg 管道，也没有 Python 推理子进程：
 
 1. **硬件解码零拷贝**：`AVAssetReader`（VideoToolbox）解码出 `IOSurface` 支持的 `CVPixelBuffer`，通过 `CVMetalTextureCache` 直接绑定为 Metal 纹理，由着色器写入统一内存的 FP16 缓冲区。
-2. **GPU 光流与 MLX 批量推理**：先在 Metal 里做 2 尺度 Lucas-Kanade 稠密光流插帧，再把 1–4 帧组成微批次交给 `libmlx.dylib` C++ 执行 `RRDBNet` 或 `SRVGGNetCompact` 超分；超分输出通过 `newBufferWithBytesNoCopy` 直接交回 Metal。
-3. **两步空间光照场 + 10-bit 直写编码**：Metal 先算一张 1/8 分辨率的 2D 空间光照图，再在单次融合 Pass 里完成缩放、8-bit 去色带、局部对比分离、高光拓展（最高 1000 nit）、广色域矩阵、PQ / HLG / Log 曲线、胶片颗粒与 10-bit TPDF 抖动，直接写入 `AVAssetWriter` 复用的 10-bit `p010le` / `p210le` `IOSurface` 平面。
-4. **音频直通**：原片压缩音轨在独立线程里零重编码写入同一个 `.mov` 容器。
+2. **Metal 4 层金字塔光流 + MLX 超分**：开启补帧时先在 Metal 里做 4 层双向 Lucas-Kanade 光流插帧；开启超分时按微批次交给 `libmlx.dylib` C++ 执行 `SRVGGNetCompact` 或 `RRDBNet`，输出经 `newBufferWithBytesNoCopy` 零拷贝交回 Metal。
+3. **GMNet (BF16) 神经高光重建 + 10-bit 直写编码**：开启转 Log / HDR 时，MLX `bfloat16` 运行双分支 `GMNet` 预测物理 HDR Gain Map（视频导出时叠加时域 EMA 并在硬切时自动重置，消除帧间频闪），随后在单次融合 Metal Pass 中完成边缘感知双边上采样、8-bit 去色带、`Linear HDR → Apple Log / DWG / PQ / HLG` 官方曲线编码、胶片颗粒与 10-bit TPDF 抖动，直接写入 `AVAssetWriter` 复用的 `p010le` / `p210le` / `nv12` `IOSurface` 平面。
+4. **独立音轨线程**：原片音轨支持无损直通、重编码 AAC 320kbps 或静音，与视频编码并行写入同一封装容器。
 
 ---
 
-## 实现上的几个取舍与亮点
+## 几个工程取舍与实测细节
 
-- **去掉 FFmpeg 管道**：早期版本把 16-bit `rgb48le` 通过管道喂给 FFmpeg，再由 CPU `swscale` 转成 10-bit YUV，4K 60fps 下管道吞吐要到 3 GB/s。改用 `VideoToolbox IOSurface` 与 Metal 直写后，整套编解码加后处理开销压到了每帧 ~10ms（纯 Metal 管线实测 93 fps）。
-- **让 SDR 转 HDR 不只是“变灰”**：仅靠 1D 曲线把 8-bit Rec.709 映射到 Log 或 PQ，画面往往发灰发闷。加入 2D 空间光照场后，着色器能区分光源、反光高光和阴影腔体，先做局部对比去雾再按空间权重拉伸高光，并写入标准 NCLC 元数据（`bt2020` / `smpte2084` / `bt2020nc`），在支持 HDR 的 Mac 屏幕上能触发真实的峰值亮度。
-- **双架构 C++ MLX 超分**：同一个原生加载器自动识别 `SRVGGNetCompact`（`Real-ESRGAN-general-x4v3`、夜景降噪 `WDN`）和 `RRDBNet`（23 层 `x4plus`、6 层 `anime-6B`），不用拆成两套运行时。
-- **紧凑 10-bit 体积**：ProRes 422 HQ 在 1080p48 下码率约 300 Mbps，本地存放压力很大。默认采用硬件 HEVC Main10 (`p010le`) 质量模式后，1080p48 真 10-bit HDR10 / Apple Log 实测在 6–8 Mbps（约 0.8–0.9 MB/s），体积缩到约 1/30，剪辑软件里回放也比较轻快；需要 4:2:2 帧内母版时仍可切到 ProRes LT / HQ。
-- **关闭即释放资源**：在 Tauri 窗口关闭事件里显式中止进行中的导出和下载线程，释放 C++ 侧持有的 Metal 预览缓冲与 MLX 权重张量，清理 `/tmp` 临时帧并退出主进程。
-
----
-
-## 技术路线与实测数据
-
-### 三轮迭代对比（Apple M1 Pro 32GB）
-
-测试素材为同一段 `854×480 @ 24fps` 8-bit Rec.709 含音轨视频，目标输出 `1920×1080 @ 48fps` 10-bit HEVC HDR10 / Apple Log：
-
-| 阶段 | 路线 | 平均速度 | 1 秒耗时 | 成片大小 |
-| :--- | :--- | :---: | :---: | :---: |
-| v1 | Rust 调度 + Python/MLX + FFmpeg `rgb48le` 管道（串行，Tile 384） | 0.76 fps | ~63.0s | 1.00 MB |
-| v2 | Python/MLX + `mx.compile` + 大分块 + NCLC 注入 | 1.43 fps | 34.08s | 0.99 MB |
-| v3（AI 超分） | Rust + MLX C++ (Batch 4) + VideoToolbox `IOSurface` + 融合 Metal Shader | **2.79 fps** | **17.22s** | **0.89 MB** |
-| v3（纯 Metal） | Rust + VideoToolbox `IOSurface` + Metal 光流 / Catmull-Rom / 2-Pass HDR | **93.00 fps** | **0.52s** | **0.73 MB** |
-
-### 后续计划
-
-- 接入一步视频扩散超分模型（`SeedVR2` / `FlashVSR+`），补齐 480p 拉 4K/6K 时生成纹理的能力；
-- 将 `RIFE 4.25` 深度光流网络移植到 C++ MLX，替代当前 2 尺度传统光流；
-- 封装为 DaVinci Resolve (`OFX`) 或 Final Cut Pro (`FxPlug 4`) 插件。
+- **为什么 GMNet 用 `bfloat16` 而不是 `float16`**：`GMNet` 的深层无 BN 残差块在 `float16` 下会超过 65504 溢出成 `NaN`。切到 Apple Silicon MLX 原生 `bfloat16`（保留 FP32 指数范围）后，与 FP32 的 Gain Map 平均绝对误差仅 `0.00026`，同时显存直接减半。
+- **为什么预测 Gain Map 比直接像素生成更适合剪辑**：Gain Map 与输出分辨率解耦，既保留了原片 100% 锐度、不会把人脸和细节糊成塑料感，又能通过 $\text{HDR}_{\text{linear}} = \text{SDR}_{\text{linear}} \times 2^{\text{GainMap}}$ 还原出干净的物理线性光，一套权重同时精确转出 Apple Log、DWG、HDR10 PQ 和 HLG。
+- **硬件编码防踩坑**：M1 / M2 / M3 芯片的 VideoToolbox 硬件 HEVC 编码器仅支持 10-bit 4:2:0（M4 起支持 4:2:2）。当用户在 M1–M3 上选择 HEVC 4:2:2 时，引擎通过 `canApplyOutputSettings` 提前探测并平滑回退到 Main10 4:2:0；需要真正 10-bit 4:2:2 帧内母版时，直接在交付面板切 ProRes 422 / HQ 即可。
+- **体积与速度实测（Apple M1 Pro 32GB）**：
+  - **GMNet BF16 推理基准（单帧 `mx.compile`）**：
+    - `AI 极速 (1/4 尺度)`：480p `61.3 fps`（72 MB）· 1080p `18.1 fps`（258 MB）· 4K `4.9 fps`（948 MB）
+    - `AI 精修 (1/2 尺度)`：480p `22.3 fps`（209 MB）· 1080p `4.9 fps`（948 MB）· 4K `1.2 fps`（1.7 GB）
+  - **完整端到端管线（`854×480@24fps → 1080p` 10-bit HEVC）**：
+    - 纯 Metal + 4 层双向光流 48fps：`53.55 fps`，成片 `0.80 MB`（6.7 Mbps）
+    - GMNet BF16 (1/4) + Apple Log 10-bit：峰值 MLX 仅 `74 MB`，稳态推理 `> 20 fps`，成片 `0.68 MB`
+    - Real-ESRGAN-x4 (Batch 4) + 10-bit Log：`2.79 fps`，成片 `0.89 MB`
 
 ---
 
@@ -62,42 +57,51 @@
 
 ### 直接下载安装包（Apple Silicon macOS 14+）
 
-1. 在 [Releases](https://github.com/tanzhijir-04/cine-mlx/releases) 下载 `Cine-Upscale-v0.2.0-macos-arm64.dmg`。
-2. 打开镜像，把 `Cine-Upscale.app` 拖进「应用程序」。安装包里已经打入了 `libmlx.dylib`、`mlx.metallib` 和 Metal 着色器，不需要先装 Python 或 Homebrew。
-3. 首次打开如果系统拦截未公证应用，右键点「打开」或运行：
+1. 在 [Releases](https://github.com/tanzhijir-04/cine-mlx/releases) 下载最新版 `Cine-Upscale-v0.3.0-macos-arm64.dmg`。
+2. 打开镜像，把 `Cine-Upscale.app` 拖进「应用程序」。安装包里已内置 `libmlx.dylib`、`mlx.metallib`、Metal 着色器以及两套 **GMNet (BF16)** 权重，不需要 Python 或 Homebrew，装完就能离线把 709 转成 Apple Log。
+3. 首次打开若 macOS 提示未公证应用，右键点「打开」或运行：
    ```bash
    xattr -cr /Applications/Cine-Upscale.app
    ```
-4. 打开软件后点击右上角「模型管理」，按需要下载超分权重即可开始处理。
+4. 需要 AI 超分时，打开右上角「模型管理」，按需多线程下载 `Real-ESRGAN` 权重即可。
 
 ### 从源码编译
 
-需要 Apple Silicon Mac（macOS 14+），先安装依赖：
+需要 Apple Silicon Mac（macOS 14+）：
 
 ```bash
 brew install mlx rust ffmpeg
 ```
 
-拉取代码并打包自包含 `.app` 和 `.dmg`：
+拉取代码、转换官方 GMNet 权重（可选，约 10 秒）并打包自包含 `.app` 和 `.dmg`：
 
 ```bash
 git clone https://github.com/tanzhijir-04/cine-mlx.git
 cd cine-mlx
-./scripts/package_macos.sh 0.2.0
+python3 scripts/fetch_gmnet_weights.py
+./scripts/package_macos.sh 0.3.0
 open Cine-Upscale.app
 ```
 
-也可以直接用命令行工具（CLI）：
+也可以直接使用原生命令行工具（CLI）：
 
 ```bash
-# 480P 24fps Rec.709 -> 1080P 48fps 10-bit HDR10 PQ
-./target/release/cine-upscale enhance input.mp4 -o out_hdr10.mov \
-  --scale 1080p --fps-mult 2 --color-space hdr10-pq --codec hevc-10bit --quality 68
-
-# 纯 Metal 极速档 -> 10-bit Apple Log
+# 8-bit Rec.709 -> 1080p 10-bit Apple Log（自动启用 GMNet BF16）
 ./target/release/cine-upscale enhance input.mp4 -o out_apple_log.mov \
-  --vsr-backend mlx-fast --scale 1080p --fps-mult 2 --color-space apple-log --codec hevc-10bit
+  --scale 1080p --fps-mult 1 --vsr-backend mlx-fast --color-space apple-log --codec hevc-10bit --quality 72
+
+# 480p 24fps -> 1080p 48fps 真 10-bit HDR10 PQ
+./target/release/cine-upscale enhance input.mp4 -o out_hdr10.mov \
+  --scale 1080p --fps-mult 2 --color-space hdr10-pq --codec hevc-10bit --quality 72
 ```
+
+---
+
+## 开源致谢
+
+- **[GMNet (ICLR 2025)](https://github.com/qtlark/GMNet)** — 双分支 HDR Gain Map 神经逆色调映射模型
+- **[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)** & **[mlx-community](https://huggingface.co/mlx-community)** — 开源超分架构与 MLX 权重
+- **[Apple MLX](https://github.com/ml-explore/mlx)** & **[Tauri v2](https://v2.tauri.app/)**
 
 ---
 
@@ -105,13 +109,15 @@ open Cine-Upscale.app
 
 ```text
 cine-mlx/
-├── apps/desktop/                 # Tauri v2 桌面端（离线前端、多线程模型下载、资源监控）
+├── apps/desktop/                 # Tauri v2 桌面端（独立模块面板、达芬奇交付、多线程下载、热更新）
 ├── crates/cine-cli/              # 原生零拷贝命令行工具
 ├── native/                       # 核心零拷贝引擎（Objective-C++20 + Metal + MLX C++）
 │   ├── include/cine_native.h
 │   ├── shaders/cine_kernels.metal
 │   └── src/cine_native.mm
 ├── engine/                       # Python + MLX 实验性回退管线
-├── docs/assets/                  # 架构图 SVG 与软件界面截图
-└── scripts/package_macos.sh      # 打包自包含 .app / .dmg / CLI 脚本
+├── docs/assets/                  # 架构图 SVG 与界面截图
+└── scripts/
+    ├── fetch_gmnet_weights.py    # 拉取并转换官方 GMNet 权重为 MLX BF16 safetensors
+    └── package_macos.sh          # 打包自包含 .app / .dmg / CLI 脚本
 ```

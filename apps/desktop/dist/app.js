@@ -58,18 +58,68 @@ class Spring1D {
 }
 
 // ============================================================================
-// 2. APPLICATION STATE
+// 2. APPLICATION STATE (Modular Switches + GMNet AI ITM + DaVinci Deliver)
 // ============================================================================
 const config = {
+  // Independent module switches
+  enableColor: true,
+  enableVsr: true,
+  enableVfi: false,
+
+  // Module 1: Color & Neural ITM (709 -> Log / HDR)
+  color: 'apple-log',              // apple-log | davinci-wg | hdr10-pq | hdr-hlg
+  itmEngine: 'gmnet-fast',         // gmnet-fast | gmnet-fine | metal
+  itmModelId: 'gmnet-realworld',   // gmnet-realworld | gmnet-cinema
+  highlight: 85,
+  grain: 6,
+
+  // Module 2: VSR
   resolution: '1080p',
   modelId: 'realesrgan-general-x4v3',
-  fpsPreset: '60',      // '30' | '50' | '60' | '90' | '120' | 'custom'
+
+  // Module 3: VFI
+  fpsPreset: '60',                 // '30' | '50' | '60' | '90' | '120' | 'custom'
   customFps: 48,
-  color: 'hdr10-pq',    // hdr10-pq | hdr-hlg | apple-log | davinci-wg
-  highlight: 80,
-  grain: 8,
-  format: 'hevc',       // hevc | prores-lt | prores
-  quality: 68,
+  vfiModelId: 'metal-pyramid4-vfi',
+
+  // Module 4: DaVinci-style Deliver Settings
+  deliverPreset: 'davinci-master', // davinci-master | fcpx-prores | compact-log | web-hdr10 | sdr-share | custom
+  container: 'mov',                // mov | mp4
+  format: 'hevc',                  // hevc | prores-422 | prores-lt | prores | h264
+  chroma: '422',                   // 420 | 422
+  rateMode: 'bitrate',             // auto | bitrate
+  quality: 72,
+  bitrateMbps: 45,
+  keyframeSec: 1,                  // 0 | 1 | 0.5
+  audioMode: 'passthrough',        // passthrough | aac | none
+};
+
+const DELIVER_PRESETS = {
+  'davinci-master': {
+    label: '达芬奇精调',
+    enableColor: true, color: 'apple-log', itmEngine: 'gmnet-fast',
+    container: 'mov', format: 'hevc', chroma: '422', rateMode: 'bitrate', bitrateMbps: 45, quality: 78, keyframeSec: 1, audioMode: 'passthrough',
+  },
+  'fcpx-prores': {
+    label: 'FCPX ProRes',
+    enableColor: true, color: 'apple-log', itmEngine: 'gmnet-fast',
+    container: 'mov', format: 'prores', chroma: '422', rateMode: 'auto', bitrateMbps: 180, quality: 90, keyframeSec: 0, audioMode: 'passthrough',
+  },
+  'compact-log': {
+    label: '紧凑 10-bit',
+    enableColor: true, color: 'apple-log', itmEngine: 'gmnet-fast',
+    container: 'mov', format: 'hevc', chroma: '420', rateMode: 'auto', bitrateMbps: 24, quality: 70, keyframeSec: 1, audioMode: 'passthrough',
+  },
+  'web-hdr10': {
+    label: 'HDR10 直出',
+    enableColor: true, color: 'hdr10-pq', itmEngine: 'gmnet-fast',
+    container: 'mp4', format: 'hevc', chroma: '420', rateMode: 'bitrate', bitrateMbps: 35, quality: 76, keyframeSec: 1, audioMode: 'aac',
+  },
+  'sdr-share': {
+    label: 'SDR 通用',
+    enableColor: false,
+    container: 'mp4', format: 'h264', chroma: '420', rateMode: 'bitrate', bitrateMbps: 20, quality: 72, keyframeSec: 1, audioMode: 'aac',
+  },
 };
 
 const session = {
@@ -110,17 +160,29 @@ const RES_META = {
 };
 
 const FORMAT_META = {
-  'hevc':      { mbps: 7.4,  usesQuality: true,  hint: '10-bit 紧凑体积' },
-  'prores-lt': { mbps: 88.0, usesQuality: false, hint: '10-bit 4:2:2 剪辑友好' },
-  'prores':    { mbps: 185., usesQuality: false, hint: '10-bit 4:2:2 母版级' },
+  'hevc':       { mbps: 18.0,  isProRes: false, bitDepth: '10-bit', hint: '10-bit HEVC 硬件' },
+  'prores-422': { mbps: 147.0, isProRes: true,  bitDepth: '10-bit', hint: 'ProRes 422 剪辑标准' },
+  'prores-lt':  { mbps: 102.0, isProRes: true,  bitDepth: '10-bit', hint: 'ProRes LT 轻量 4:2:2' },
+  'prores':     { mbps: 220.0, isProRes: true,  bitDepth: '10-bit', hint: 'ProRes HQ 母版级' },
+  'h264':       { mbps: 20.0,  isProRes: false, bitDepth: '8-bit',  hint: 'H.264 通用兼容' },
 };
 
 function getTargetFps() {
+  if (!config.enableVfi) {
+    return Math.round(session.sourceFps * 100) / 100 || 24;
+  }
   if (config.fpsPreset === 'custom') {
     const v = Number(config.customFps);
     return Number.isFinite(v) && v >= 1 ? Math.min(240, Math.max(1, v)) : 60;
   }
   return Number(config.fpsPreset) || 60;
+}
+
+function getEffectiveResolution() {
+  if (!config.enableVsr) {
+    return { w: session.sourceW, h: session.sourceH, px: Math.max(0.25, (session.sourceW * session.sourceH) / (1920 * 1080)) };
+  }
+  return RES_META[config.resolution] || RES_META['1080p'];
 }
 
 // ============================================================================
@@ -145,6 +207,10 @@ const encodeACEScct = (x) => x <= 0.0078125
 
 function buildTransferLUT() {
   const lut = new Uint8ClampedArray(256);
+  if (!config.enableColor) {
+    for (let i = 0; i < 256; i++) lut[i] = i;
+    return lut;
+  }
   const isLog = config.color !== 'rec709';
   const str = config.highlight / 100;
   for (let i = 0; i < 256; i++) {
@@ -247,6 +313,13 @@ function initSlider(id, onInput) {
   const end = () => el.classList.remove('dragging');
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
+  return {
+    setValue(v) {
+      const clamped = Math.min(max, Math.max(min, v));
+      el.dataset.value = clamped;
+      paint(clamped);
+    },
+  };
 }
 
 // ============================================================================
@@ -376,10 +449,10 @@ async function openVideoByPath(filePath) {
     };
     vid.onerror = () => {
       enterWorkspace(meta, null);
-      showToast('已载入视频（原生硬件解码渲染实时对比帧）', false);
+      showToast('已导入素材 · 使用原生硬件解码生成预览帧', false);
     };
   } catch (err) {
-    showError(String(err), '选择其他视频', pickVideoFile);
+    showError('打不开这个视频。它可能已损坏或使用了暂不支持的编码，试试换一个 MP4 或 MOV。', '换一个视频', pickVideoFile);
   }
 }
 
@@ -430,7 +503,6 @@ function returnToEmpty() {
 
 document.getElementById('btnEmptyOpen').addEventListener('pointerdown', pickVideoFile);
 document.getElementById('btnTopOpen').addEventListener('pointerdown', pickVideoFile);
-document.getElementById('btnEmptySample').addEventListener('pointerdown', openSampleVideo);
 document.getElementById('btnCloseFile').addEventListener('pointerdown', returnToEmpty);
 
 // Native Tauri drag & drop support
@@ -454,20 +526,71 @@ const btnModelTrigger = document.getElementById('btnModelTrigger');
 const modelTriggerLabel = document.getElementById('modelTriggerLabel');
 const selectedModelHint = document.getElementById('selectedModelHint');
 const modelMenu = document.getElementById('modelMenu');
+const btnVfiModelTrigger = document.getElementById('btnVfiModelTrigger');
+const vfiModelTriggerLabel = document.getElementById('vfiModelTriggerLabel');
+const selectedVfiModelHint = document.getElementById('selectedVfiModelHint');
+const vfiModelMenu = document.getElementById('vfiModelMenu');
 const modelModal = document.getElementById('modelModal');
 const modelListContainer = document.getElementById('modelListContainer');
 const modelStorageSummary = document.getElementById('modelStorageSummary');
 const dlBadgeCount = document.getElementById('dlBadgeCount');
 const selectThreads = document.getElementById('selectThreads');
 
+function positionMenuPopover(menuEl, triggerEl) {
+  if (!menuEl || !triggerEl) return;
+  const r = triggerEl.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const mw = 300;
+  const left = Math.max(12, Math.min(vw - mw - 12, r.right - mw));
+  menuEl.style.left = `${left}px`;
+
+  // Measure natural height to decide whether to open downward or flip upward
+  const estH = Math.min(menuEl.scrollHeight || 260, Math.min(420, vh * 0.7));
+  const spaceBelow = vh - r.bottom - 14;
+  if (spaceBelow >= estH || spaceBelow >= r.top - 14) {
+    menuEl.style.top = `${r.bottom + 6}px`;
+    menuEl.style.bottom = 'auto';
+    menuEl.style.transformOrigin = 'top right';
+  } else {
+    menuEl.style.top = 'auto';
+    menuEl.style.bottom = `${vh - r.top + 6}px`;
+    menuEl.style.transformOrigin = 'bottom right';
+  }
+}
+
 function setModelMenuOpen(open) {
+  if (open) {
+    if (vfiModelMenu) setVfiModelMenuOpen(false);
+    positionMenuPopover(modelMenu, btnModelTrigger);
+  }
   modelMenu.classList.toggle('open', open);
   modelMenu.classList.toggle('closed', !open);
   btnModelTrigger.setAttribute('aria-expanded', String(open));
 }
 
+function setVfiModelMenuOpen(open) {
+  if (!vfiModelMenu || !btnVfiModelTrigger) return;
+  if (open) {
+    setModelMenuOpen(false);
+    positionMenuPopover(vfiModelMenu, btnVfiModelTrigger);
+  }
+  vfiModelMenu.classList.toggle('open', open);
+  vfiModelMenu.classList.toggle('closed', !open);
+  btnVfiModelTrigger.setAttribute('aria-expanded', String(open));
+}
+
+const inspectorScrollEl = document.querySelector('.inspector-scroll');
+if (inspectorScrollEl) {
+  inspectorScrollEl.addEventListener('scroll', () => {
+    setModelMenuOpen(false);
+    setVfiModelMenuOpen(false);
+  }, { passive: true });
+}
+
 function openModelModal() {
   setModelMenuOpen(false);
+  setVfiModelMenuOpen(false);
   modelModal.classList.remove('closed');
   modelModal.classList.add('open');
   refreshModels();
@@ -478,7 +601,6 @@ function closeModelModal() {
 }
 
 document.getElementById('btnModelsTop').addEventListener('pointerdown', openModelModal);
-document.getElementById('btnEmptyModels').addEventListener('pointerdown', openModelModal);
 document.getElementById('btnCloseModelModal').addEventListener('pointerdown', closeModelModal);
 modelModal.addEventListener('pointerdown', (e) => { if (e.target === modelModal) closeModelModal(); });
 
@@ -510,9 +632,15 @@ async function refreshModels() {
 
 function syncSelectedModelUI() {
   const m = modelsCatalog.find(x => x.id === config.modelId);
-  if (!m) return;
-  modelTriggerLabel.textContent = m.name;
-  selectedModelHint.textContent = m.summary;
+  if (m) {
+    modelTriggerLabel.textContent = m.name;
+    selectedModelHint.textContent = m.summary;
+  }
+  const vm = modelsCatalog.find(x => x.id === config.vfiModelId) || modelsCatalog.find(x => x.category === 'vfi');
+  if (vm && vfiModelTriggerLabel && selectedVfiModelHint) {
+    vfiModelTriggerLabel.textContent = vm.name;
+    selectedVfiModelHint.textContent = vm.summary;
+  }
 }
 
 function updateDownloadBadge() {
@@ -622,6 +750,57 @@ function renderModelDropdown() {
   });
   const mgrBtn = document.getElementById('ddOpenManager');
   if (mgrBtn) mgrBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); openModelModal(); });
+
+  renderVfiModelDropdown();
+}
+
+function renderVfiModelDropdown() {
+  if (!vfiModelMenu) return;
+  const vfiModels = modelsCatalog.filter(m => m.category === 'vfi');
+  vfiModelMenu.innerHTML = vfiModels.map(m => {
+    const selected = config.vfiModelId === m.id;
+    const dl = activeDownloads[m.id];
+    let right = '';
+    if (dl) {
+      right = `<span class="t-mono" style="font-size:11px;color:var(--primary);">${Math.round(dl.percent)}%</span>`;
+    } else if (m.installed) {
+      right = selected ? `<span style="color:var(--primary);font-weight:700;">✓</span>` : `<span style="font-size:10.5px;color:var(--muted-foreground);">${m.badge}</span>`;
+    } else {
+      right = `<button data-vfi-dl="${m.id}" class="vfi-dd-dl-btn pressable" style="padding:3px 8px;border-radius:6px;background:var(--primary);color:#fff;font-size:10.5px;font-weight:600;">下载 ${m.size_label}</button>`;
+    }
+    return `
+      <div data-vfi-pick="${m.id}" class="model-row">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">
+          <span style="font-weight:600;color:var(--foreground);">${m.name}</span>
+          ${right}
+        </div>
+        <div style="font-size:10.5px;color:var(--muted-foreground);margin-top:3px;line-height:1.35;">${m.summary}</div>
+      </div>
+    `;
+  }).join('') + `
+    <div style="border-top:1px solid var(--border);margin-top:4px;padding-top:4px;">
+      <button id="vfiDdOpenManager" class="pressable btn-ghost" style="width:100%;justify-content:center;font-size:11.5px;color:var(--primary);">管理全部模型…</button>
+    </div>
+  `;
+
+  vfiModelMenu.querySelectorAll('.vfi-dd-dl-btn').forEach(btn => {
+    btn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      startModelDownload(btn.dataset.vfiDl);
+    });
+  });
+  vfiModelMenu.querySelectorAll('[data-vfi-pick]').forEach(row => {
+    row.addEventListener('pointerdown', () => {
+      const m = modelsCatalog.find(x => x.id === row.dataset.vfiPick);
+      if (!m || !m.installed) return;
+      config.vfiModelId = m.id;
+      syncSelectedModelUI();
+      renderVfiModelDropdown();
+      setVfiModelMenuOpen(false);
+    });
+  });
+  const mgrBtn = document.getElementById('vfiDdOpenManager');
+  if (mgrBtn) mgrBtn.addEventListener('pointerdown', (e) => { e.stopPropagation(); openModelModal(); });
 }
 
 function renderModelManagerSheet() {
@@ -631,7 +810,9 @@ function renderModelManagerSheet() {
   const list = modelsCatalog.filter(m => session.modelFilter === 'all' || m.category === session.modelFilter);
   modelListContainer.innerHTML = list.map(m => {
     const dl = activeDownloads[m.id];
-    const isSelected = config.modelId === m.id;
+    const isSelected = (m.category === 'vsr' && config.modelId === m.id)
+      || (m.category === 'itm' && config.itmModelId === m.id)
+      || (m.category === 'vfi' && config.vfiModelId === m.id);
     let actionHtml = '';
     if (dl) {
       actionHtml = `
@@ -640,7 +821,7 @@ function renderModelManagerSheet() {
           <button data-cancel-dl="${m.id}" class="pressable btn-subtle" style="height:26px;font-size:11px;">取消下载</button>
         </div>`;
     } else if (m.installed) {
-      const pickBtn = m.category === 'vsr'
+      const pickBtn = (m.category === 'vsr' || m.category === 'itm' || m.category === 'vfi')
         ? (isSelected
           ? `<span class="model-tag ready">当前使用中</span>`
           : `<button data-use-model="${m.id}" class="pressable btn-subtle" style="height:28px;font-size:11.5px;">使用模型</button>`)
@@ -696,13 +877,26 @@ function renderModelManagerSheet() {
   });
   modelListContainer.querySelectorAll('[data-use-model]').forEach(btn => {
     btn.addEventListener('pointerdown', () => {
-      config.modelId = btn.dataset.useModel;
-      syncSelectedModelUI();
-      renderModelDropdown();
+      const picked = modelsCatalog.find(x => x.id === btn.dataset.useModel);
+      if (!picked) return;
+      if (picked.category === 'itm') {
+        config.itmModelId = picked.id;
+        if (config.itmEngine === 'metal') config.itmEngine = 'gmnet-fast';
+        if (segItmModelCtrl) segItmModelCtrl.setValue(config.itmModelId, false);
+        if (segItmEngineCtrl) segItmEngineCtrl.setValue(config.itmEngine, false);
+      } else if (picked.category === 'vfi') {
+        config.vfiModelId = picked.id;
+        syncSelectedModelUI();
+        renderVfiModelDropdown();
+      } else {
+        config.modelId = picked.id;
+        syncSelectedModelUI();
+        renderModelDropdown();
+      }
       renderModelManagerSheet();
       syncUI();
       scheduleRealAiPreview(40);
-      showToast(`已切换为 ${modelsCatalog.find(x => x.id === config.modelId)?.name}`, false);
+      showToast(`已切换为 ${picked.name}`, false);
     });
   });
   modelListContainer.querySelectorAll('[data-del-model]').forEach(btn => {
@@ -717,8 +911,17 @@ btnModelTrigger.addEventListener('pointerdown', (e) => {
   e.stopPropagation();
   setModelMenuOpen(!modelMenu.classList.contains('open'));
 });
+if (btnVfiModelTrigger) {
+  btnVfiModelTrigger.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+    setVfiModelMenuOpen(!vfiModelMenu.classList.contains('open'));
+  });
+}
 document.addEventListener('pointerdown', (e) => {
   if (!modelMenu.contains(e.target) && !btnModelTrigger.contains(e.target)) setModelMenuOpen(false);
+  if (vfiModelMenu && btnVfiModelTrigger && !vfiModelMenu.contains(e.target) && !btnVfiModelTrigger.contains(e.target)) {
+    setVfiModelMenuOpen(false);
+  }
 });
 
 if (IS_TAURI && tauriEvent) {
@@ -820,6 +1023,10 @@ async function pollResources() {
     histCpu.push(s.cpu_percent); histCpu.shift();
     histMem.push(s.mem_percent); histMem.shift();
     histMlx.push(s.mlx_active_mb); histMlx.shift();
+
+    if (aboutEnvText && (s.gpu_name || s.cpu_brand)) {
+      aboutEnvText.textContent = `${s.gpu_name || s.cpu_brand} · MLX C++ ${s.mlx_version} · ${s.mem_total_gb.toFixed(0)} GB 统一内存`;
+    }
 
     if (monitorModal.classList.contains('open')) {
       document.getElementById('monHardwareSub').textContent =
@@ -1106,17 +1313,23 @@ async function runRealAiPreview(fastScrub = false) {
   session.aiRendering = true;
   if (!fastScrub) {
     if (aiPreviewDot) aiPreviewDot.style.background = 'var(--primary)';
-    if (aiPreviewText) aiPreviewText.textContent = 'AI GPU 正在渲染真实超分 + HDR…';
+    if (aiPreviewText) aiPreviewText.textContent = '正在生成实时对比帧…';
   }
 
   const curModel = modelsCatalog.find(m => m.id === config.modelId);
+  const curItmModel = modelsCatalog.find(m => m.id === config.itmModelId);
   try {
     const rawBuf = await invokeCmd('render_preview_frame', {
       req: {
         input_path: session.filePath,
         time_sec: session.timeSec,
+        enable_vsr: config.enableVsr,
+        enable_color: config.enableColor,
         model_id: config.modelId,
         weights_path: curModel?.local_path || null,
+        itm_engine: config.itmEngine,
+        itm_model_id: config.itmModelId,
+        itm_weights_path: curItmModel?.local_path || null,
         color_space: config.color,
         view_mode: session.viewMode,
         highlight: config.highlight,
@@ -1147,16 +1360,34 @@ async function runRealAiPreview(fastScrub = false) {
     if (aiPreviewDot) aiPreviewDot.style.background = fastScrub ? 'var(--warning)' : 'var(--success)';
     if (aiPreviewText) {
       if (fastScrub) {
-        aiPreviewText.textContent = `快速定位预览 · ${Math.round(meta.elapsed_ms)}ms`;
+        aiPreviewText.textContent = `快速定位中 · ${Math.round(meta.elapsed_ms)}ms`;
       } else {
-        const hitTag = meta.cache_hit ? 'GPU着色器秒刷' : `${Math.round(meta.elapsed_ms)}ms`;
-        aiPreviewText.textContent = `真实 AI 超分 · ${meta.vsr_used} (${meta.sr_width}×${meta.sr_height}) · ${hitTag}`;
+        const hitTag = meta.cache_hit ? '秒刷' : `${Math.round(meta.elapsed_ms)}ms`;
+        const parts = [];
+        if (config.enableColor) {
+          if (meta.itm_used && meta.itm_used.includes('gmnet')) {
+            const evTxt = meta.ai_peak_ev > 0.05 ? ` +${meta.ai_peak_ev.toFixed(2)} EV` : '';
+            parts.push(`GMNet AI${evTxt}`);
+          } else {
+            parts.push('Metal 算法');
+          }
+        }
+        if (config.enableVsr) {
+          const vsrLabel = (meta.vsr_used || '').includes('rrdb')
+            ? 'Real-ESRGAN 精细'
+            : (meta.vsr_used || '').includes('realesrgan')
+              ? 'Real-ESRGAN 超分'
+              : 'Metal 锐化';
+          parts.push(`${vsrLabel} ${meta.sr_width}×${meta.sr_height}`);
+        }
+        if (parts.length === 0) parts.push('原片直通（全部增强已关闭）');
+        aiPreviewText.textContent = `${parts.join(' · ')} · ${hitTag}`;
       }
     }
   } catch (err) {
     if (reqId !== aiReqCounter) return;
     if (aiPreviewDot) aiPreviewDot.style.background = 'var(--warning)';
-    if (aiPreviewText) aiPreviewText.textContent = `预览异常（${String(err).slice(0, 48)}）`;
+    if (aiPreviewText) aiPreviewText.textContent = '预览帧更新失败，拖动进度条或切换参数可重试';
   } finally {
     if (reqId === aiReqCounter) session.aiRendering = false;
   }
@@ -1307,7 +1538,7 @@ function renderScope() {
 }
 
 // ============================================================================
-// 11. UI CONTROLS, CUSTOM FPS & REAL ZERO-COPY EXPORT
+// 11. MODULAR SWITCHES, DAVINCI DELIVER PRESETS & REAL ZERO-COPY EXPORT
 // ============================================================================
 const lutBarWrap = document.getElementById('lutBarWrap');
 const qualityCollapse = document.getElementById('qualityCollapse');
@@ -1315,17 +1546,45 @@ const customFpsCollapse = document.getElementById('customFpsCollapse');
 const inputCustomFps = document.getElementById('inputCustomFps');
 const resReadout = document.getElementById('resReadout');
 const fpsReadout = document.getElementById('fpsReadout');
+const colorSubStatus = document.getElementById('colorSubStatus');
 const formatHint = document.getElementById('formatHint');
 const afterCornerTag = document.getElementById('afterCornerTag');
 const exportSummary = document.getElementById('exportSummary');
 
+const toggleColor = document.getElementById('toggleColor');
+const toggleVsr = document.getElementById('toggleVsr');
+const toggleVfi = document.getElementById('toggleVfi');
+const cardColor = document.getElementById('cardColor');
+const cardVsr = document.getElementById('cardVsr');
+const cardVfi = document.getElementById('cardVfi');
+const collapseColor = document.getElementById('collapseColor');
+const collapseVsr = document.getElementById('collapseVsr');
+const collapseVfi = document.getElementById('collapseVfi');
+const collapseItmModel = document.getElementById('collapseItmModel');
+
+const deliverPresetLabel = document.getElementById('deliverPresetLabel');
+const selContainer = document.getElementById('selContainer');
+const selCodec = document.getElementById('selCodec');
+const selChroma = document.getElementById('selChroma');
+const selKeyframe = document.getElementById('selKeyframe');
+const selAudio = document.getElementById('selAudio');
+const rateAutoBox = document.getElementById('rateAutoBox');
+const rateBitrateBox = document.getElementById('rateBitrateBox');
+
 function estimateExport() {
-  const r = RES_META[config.resolution];
-  const f = FORMAT_META[config.format];
+  const r = getEffectiveResolution();
+  const f = FORMAT_META[config.format] || FORMAT_META['hevc'];
   const tfps = getTargetFps();
   const fpsRatio = tfps / Math.max(1, session.sourceFps);
-  const qFactor = f.usesQuality ? Math.pow(1.032, config.quality - 68) : 1.0;
-  const mbps = f.mbps * Math.pow(r.px, 0.72) * Math.pow(Math.max(0.5, fpsRatio), 0.55) * qFactor;
+  let mbps;
+  if (f.isProRes) {
+    mbps = f.mbps * Math.pow(r.px, 0.85) * Math.pow(Math.max(0.5, fpsRatio), 0.75);
+  } else if (config.rateMode === 'bitrate') {
+    mbps = config.bitrateMbps;
+  } else {
+    const qFactor = Math.pow(1.032, config.quality - 68);
+    mbps = f.mbps * Math.pow(r.px, 0.72) * Math.pow(Math.max(0.5, fpsRatio), 0.55) * qFactor;
+  }
   const mb = (mbps * session.durationSec) / 8;
   return {
     sizeStr: mb >= 1000 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`,
@@ -1333,27 +1592,118 @@ function estimateExport() {
 }
 
 let segLutCtrl = null;
+let segColorCtrl = null;
+let segItmEngineCtrl = null;
+let segItmModelCtrl = null;
+let segRateModeCtrl = null;
+let sliderQualityCtrl = null;
+let sliderBitrateCtrl = null;
+
+function markDeliverCustom() {
+  config.deliverPreset = 'custom';
+  document.querySelectorAll('#deliverPresets .preset-pill').forEach(b => b.classList.remove('active'));
+}
+
+function applyDeliverPreset(presetId) {
+  const p = DELIVER_PRESETS[presetId];
+  if (!p) return;
+  config.deliverPreset = presetId;
+  if (typeof p.enableColor === 'boolean') {
+    config.enableColor = p.enableColor;
+    toggleColor.checked = p.enableColor;
+  }
+  if (p.color) {
+    config.color = p.color;
+    if (segColorCtrl) segColorCtrl.setValue(p.color, false);
+  }
+  if (p.itmEngine) {
+    config.itmEngine = p.itmEngine;
+    if (segItmEngineCtrl) segItmEngineCtrl.setValue(p.itmEngine, false);
+  }
+  config.container = p.container;
+  config.format = p.format;
+  config.chroma = p.chroma;
+  config.rateMode = p.rateMode;
+  config.bitrateMbps = p.bitrateMbps;
+  config.quality = p.quality;
+  config.keyframeSec = p.keyframeSec;
+  config.audioMode = p.audioMode;
+
+  selContainer.value = config.container;
+  selCodec.value = config.format;
+  selChroma.value = config.chroma;
+  selKeyframe.value = String(config.keyframeSec);
+  selAudio.value = config.audioMode;
+  if (segRateModeCtrl) segRateModeCtrl.setValue(config.rateMode, false);
+  if (sliderQualityCtrl) sliderQualityCtrl.setValue(config.quality);
+  if (sliderBitrateCtrl) sliderBitrateCtrl.setValue(config.bitrateMbps);
+  document.getElementById('valQuality').textContent = String(config.quality);
+  document.getElementById('valBitrate').textContent = `${config.bitrateMbps} Mbps`;
+
+  document.querySelectorAll('#deliverPresets .preset-pill').forEach(b => {
+    b.classList.toggle('active', b.dataset.preset === presetId);
+  });
+
+  syncUI();
+  scheduleRealAiPreview(40);
+}
+
 function syncUI() {
-  const r = RES_META[config.resolution];
+  const r = getEffectiveResolution();
   const tfps = getTargetFps();
-  resReadout.textContent = `${r.w} × ${r.h}`;
-  fpsReadout.textContent = `${Math.round(session.sourceFps)} → ${tfps} fps`;
+
+  // Module 1: Color / Log
+  cardColor.classList.toggle('is-off', !config.enableColor);
+  collapseColor.classList.toggle('collapsed', !config.enableColor);
+  collapseItmModel.classList.toggle('collapsed', config.itmEngine === 'metal');
 
   const colorLabels = {
-    'hdr10-pq': { tag: 'HDR10 1000nit', hint: '真 10-bit PQ · 1000 nit' },
-    'hdr-hlg':  { tag: 'HDR HLG',       hint: '真 10-bit BT.2100 HLG' },
-    'apple-log': { tag: 'Apple Log',    hint: '10-bit Rec.2020 调色灰片' },
-    'davinci-wg': { tag: 'DWG Log',     hint: '10-bit 达芬奇宽色域' },
+    'hdr10-pq':   { tag: 'HDR10 1000nit', hint: '10-bit PQ · 1000 nit 直出' },
+    'hdr-hlg':    { tag: 'HDR HLG',       hint: '10-bit BT.2100 广电 HDR' },
+    'apple-log':  { tag: 'Apple Log',     hint: '10-bit 调色灰片 · 适配达芬奇 / FCPX' },
+    'davinci-wg': { tag: 'DWG Log',       hint: '10-bit 达芬奇宽色域工作流' },
   };
-  const cm = colorLabels[config.color] || colorLabels['hdr10-pq'];
-  afterCornerTag.textContent = `成片 · ${config.resolution.toUpperCase()} ${tfps}fps · ${cm.tag}`;
+  const cm = colorLabels[config.color] || colorLabels['apple-log'];
+  const engineLabel = config.itmEngine === 'metal'
+    ? 'Metal 极速'
+    : (config.itmEngine === 'gmnet-fine' ? 'GMNet AI 精修' : 'GMNet AI 极速');
+  colorSubStatus.textContent = config.enableColor ? `${cm.tag} · ${engineLabel}` : '已关闭 · 保留原片 Rec.709 色彩';
+
   const ch = document.getElementById('colorHint');
   if (ch) ch.textContent = cm.hint;
+  const ieh = document.getElementById('itmEngineHint');
+  if (ieh) {
+    ieh.textContent = config.itmEngine === 'metal'
+      ? '纯 GPU 物理曲线 · 极速导出'
+      : (config.itmEngine === 'gmnet-fine' ? 'AI 高精度高光重建 · 边缘更细腻' : 'AI 语义找光源 · 兼顾速度与质感');
+  }
+  const imh = document.getElementById('itmModelHint');
+  if (imh) imh.textContent = config.itmModelId === 'gmnet-cinema' ? '电影母版 · +3.0 EV' : '真实实拍 · 1015 nit';
 
-  customFpsCollapse.classList.toggle('collapsed', config.fpsPreset !== 'custom');
+  // Module 2: VSR
+  cardVsr.classList.toggle('is-off', !config.enableVsr);
+  collapseVsr.classList.toggle('collapsed', !config.enableVsr);
+  resReadout.textContent = config.enableVsr
+    ? `${r.w} × ${r.h}`
+    : `已关闭 · 保持原分辨率 (${session.sourceW}×${session.sourceH})`;
 
-  // Show Log/LUT toggle only for Log grading spaces
-  const isLog = (config.color === 'apple-log' || config.color === 'davinci-wg');
+  // Module 3: VFI
+  cardVfi.classList.toggle('is-off', !config.enableVfi);
+  collapseVfi.classList.toggle('collapsed', !config.enableVfi);
+  fpsReadout.textContent = config.enableVfi
+    ? `${Math.round(session.sourceFps)} → ${tfps} fps`
+    : `已关闭 · 保持原片 (${Math.round(session.sourceFps)} fps)`;
+  customFpsCollapse.classList.toggle('collapsed', !config.enableVfi || config.fpsPreset !== 'custom');
+
+  // Corner tag
+  const tagParts = [];
+  tagParts.push(config.enableVsr ? config.resolution.toUpperCase() : '原分');
+  tagParts.push(config.enableVfi ? `${tfps}fps` : `${Math.round(session.sourceFps)}fps`);
+  tagParts.push(config.enableColor ? cm.tag : 'Rec.709');
+  afterCornerTag.textContent = `成片 · ${tagParts.join(' · ')}`;
+
+  // Show Log/LUT toggle only when Color is ON and Log grading space selected
+  const isLog = config.enableColor && (config.color === 'apple-log' || config.color === 'davinci-wg');
   lutBarWrap.style.opacity = isLog ? '1' : '0';
   lutBarWrap.style.pointerEvents = isLog ? 'auto' : 'none';
   if (!isLog) {
@@ -1363,23 +1713,84 @@ function syncUI() {
     segLutCtrl.sync(true);
   }
 
-  const fm = FORMAT_META[config.format];
+  // Module 4: DaVinci Deliver constraints
+  const fm = FORMAT_META[config.format] || FORMAT_META['hevc'];
   formatHint.textContent = fm.hint;
-  qualityCollapse.classList.toggle('collapsed', !fm.usesQuality);
+  deliverPresetLabel.textContent = config.deliverPreset === 'custom'
+    ? '自定义交付参数'
+    : `预设 · ${DELIVER_PRESETS[config.deliverPreset]?.label || '自定义'}`;
+
+  if (fm.isProRes) {
+    config.container = 'mov';
+    config.chroma = '422';
+    selContainer.value = 'mov';
+    selContainer.disabled = true;
+    selChroma.value = '422';
+    selChroma.disabled = true;
+  } else if (config.format === 'h264') {
+    selContainer.disabled = false;
+    config.chroma = '420';
+    selChroma.value = '420';
+    selChroma.disabled = true;
+  } else {
+    selContainer.disabled = false;
+    selChroma.disabled = false;
+  }
+  qualityCollapse.classList.toggle('collapsed', fm.isProRes);
+  rateAutoBox.classList.toggle('hidden', config.rateMode !== 'auto');
+  rateBitrateBox.classList.toggle('hidden', config.rateMode !== 'bitrate');
 
   const est = estimateExport();
-  exportSummary.textContent = `预计约 ${est.sizeStr} · 原生零拷贝 GPU`;
+  const activeStages = [];
+  if (config.enableColor) activeStages.push(config.itmEngine === 'metal' ? 'Metal HDR' : 'GMNet AI');
+  if (config.enableVsr) activeStages.push('超分');
+  if (config.enableVfi) activeStages.push('补帧');
+  const stageStr = activeStages.length > 0 ? activeStages.join('+') : '直通转码';
+  exportSummary.textContent = `约 ${est.sizeStr} · ${stageStr} · .${config.container.toUpperCase()}`;
+
+  // Sync segmented thumbs cleanly after any collapse visibility change
+  requestAnimationFrame(() => segControllers.forEach(c => c.sync(true)));
 }
 
+// Wire Module Toggle Switches
+toggleColor.addEventListener('change', () => {
+  config.enableColor = toggleColor.checked;
+  markDeliverCustom();
+  syncUI();
+  scheduleRealAiPreview(40);
+});
+toggleVsr.addEventListener('change', () => {
+  config.enableVsr = toggleVsr.checked;
+  syncUI();
+  scheduleRealAiPreview(40);
+});
+toggleVfi.addEventListener('change', () => {
+  config.enableVfi = toggleVfi.checked;
+  syncUI();
+});
+
+// Wire Segmented Controls
 initSegmented('segResolution', (v) => { config.resolution = v; syncUI(); });
 initSegmented('segFps', (v) => {
   config.fpsPreset = v;
   syncUI();
   if (v === 'custom') setTimeout(() => inputCustomFps.focus(), 120);
 });
-initSegmented('segColor', (v) => { config.color = v; syncUI(); scheduleRealAiPreview(40); });
-initSegmented('segFormat', (v) => { config.format = v; syncUI(); });
+segColorCtrl = initSegmented('segColor', (v) => { config.color = v; markDeliverCustom(); syncUI(); scheduleRealAiPreview(40); });
+segItmEngineCtrl = initSegmented('segItmEngine', (v) => { config.itmEngine = v; markDeliverCustom(); syncUI(); scheduleRealAiPreview(40); });
+segItmModelCtrl = initSegmented('segItmModel', (v) => { config.itmModelId = v; syncUI(); scheduleRealAiPreview(40); });
+segRateModeCtrl = initSegmented('segRateMode', (v) => { config.rateMode = v; markDeliverCustom(); syncUI(); });
 segLutCtrl = initSegmented('segLut', (v) => { session.viewMode = v; scheduleRealAiPreview(40); });
+
+// Wire Deliver Preset Pills & Selects
+document.querySelectorAll('#deliverPresets .preset-pill').forEach(btn => {
+  btn.addEventListener('pointerdown', () => applyDeliverPreset(btn.dataset.preset));
+});
+selContainer.addEventListener('change', () => { config.container = selContainer.value; markDeliverCustom(); syncUI(); });
+selCodec.addEventListener('change', () => { config.format = selCodec.value; markDeliverCustom(); syncUI(); });
+selChroma.addEventListener('change', () => { config.chroma = selChroma.value; markDeliverCustom(); syncUI(); });
+selKeyframe.addEventListener('change', () => { config.keyframeSec = parseFloat(selKeyframe.value) || 0; markDeliverCustom(); syncUI(); });
+selAudio.addEventListener('change', () => { config.audioMode = selAudio.value; markDeliverCustom(); syncUI(); });
 
 inputCustomFps.addEventListener('input', () => {
   const v = parseInt(inputCustomFps.value, 10);
@@ -1397,7 +1808,8 @@ inputCustomFps.addEventListener('blur', () => {
 
 initSlider('sliderHighlight', (v) => { config.highlight = v; document.getElementById('valHighlight').textContent = `${v}%`; scheduleRealAiPreview(50); });
 initSlider('sliderGrain', (v) => { config.grain = v; document.getElementById('valGrain').textContent = `${v}%`; scheduleRealAiPreview(50); });
-initSlider('sliderQuality', (v) => { config.quality = v; document.getElementById('valQuality').textContent = `${v}`; syncUI(); });
+sliderQualityCtrl = initSlider('sliderQuality', (v) => { config.quality = v; document.getElementById('valQuality').textContent = `${v}`; markDeliverCustom(); syncUI(); });
+sliderBitrateCtrl = initSlider('sliderBitrate', (v) => { config.bitrateMbps = v; document.getElementById('valBitrate').textContent = `${v} Mbps`; markDeliverCustom(); syncUI(); });
 
 // Zoom & Scope toggles
 function toggleZoom() {
@@ -1441,7 +1853,7 @@ btnPlay.addEventListener('pointerdown', () => {
     if (session.playing) {
       session.customMedia.play().catch(() => {});
       if (aiPreviewDot) aiPreviewDot.style.background = 'var(--warning)';
-      if (aiPreviewText) aiPreviewText.textContent = '播放中 · 暂停或拖动进度条查看真实 AI 超分帧';
+      if (aiPreviewText) aiPreviewText.textContent = '播放原片中 · 暂停可对比 AI 细节';
     } else {
       session.customMedia.pause();
       session.timeSec = session.customMedia.currentTime || session.timeSec;
@@ -1502,19 +1914,31 @@ const btnPause = document.getElementById('btnPause');
 
 document.getElementById('btnExport').addEventListener('pointerdown', async () => {
   if (!session.filePath) {
-    showError('当前为内置演示画面，请先打开本地视频文件再导出', '打开视频', pickVideoFile);
+    showError('还没导入本地视频，先选一段素材再导出。', '导入视频', pickVideoFile);
     return;
   }
   const stem = session.fileName.replace(/\.[^.]+$/, '');
   const tfps = getTargetFps();
-  const tag = config.color === 'rec709' ? `${config.resolution}_${tfps}fps` : `${config.resolution}_${tfps}fps_${config.color}`;
-  const defaultName = `${stem}_${tag}.mov`;
+  const ext = config.container === 'mp4' ? 'mp4' : 'mov';
+  const tags = [];
+  if (config.enableVsr) tags.push(config.resolution);
+  if (config.enableVfi) tags.push(`${Math.round(tfps)}fps`);
+  if (config.enableColor) {
+    tags.push(config.itmEngine === 'metal' ? config.color : `GMNet_${config.color}`);
+  } else {
+    tags.push('rec709');
+  }
+  const defaultName = `${stem}_${tags.join('_')}.${ext}`;
 
   let outPath = null;
   if (IS_TAURI && tauriDialog) {
     outPath = await tauriDialog.save({
       defaultPath: defaultName,
-      filters: [{ name: 'QuickTime 视频 (.mov)', extensions: ['mov'] }],
+      filters: [
+        ext === 'mp4'
+          ? { name: 'MPEG-4 视频 (.mp4)', extensions: ['mp4'] }
+          : { name: 'QuickTime 视频 (.mov)', extensions: ['mov'] },
+      ],
     });
     if (!outPath) return;
   }
@@ -1529,20 +1953,32 @@ document.getElementById('btnExport').addEventListener('pointerdown', async () =>
   btnPause.textContent = '暂停导出';
 
   const curModel = modelsCatalog.find(m => m.id === config.modelId);
+  const curItmModel = modelsCatalog.find(m => m.id === config.itmModelId);
   try {
     await invokeCmd('start_export', {
       req: {
         input_path: session.filePath,
         output_path: outPath,
+        enable_vsr: config.enableVsr,
+        enable_vfi: config.enableVfi,
+        enable_color: config.enableColor,
         resolution: config.resolution,
         target_fps: tfps,
         model_id: config.modelId,
         weights_path: curModel?.local_path || null,
+        itm_engine: config.itmEngine,
+        itm_model_id: config.itmModelId,
+        itm_weights_path: curItmModel?.local_path || null,
         color_space: config.color,
         highlight: config.highlight,
         grain: config.grain,
+        container: config.container,
         format: config.format,
+        chroma: config.chroma,
         quality: config.quality,
+        bitrate_mbps: config.rateMode === 'bitrate' ? config.bitrateMbps : 0,
+        keyframe_sec: config.keyframeSec,
+        audio_mode: config.audioMode,
         batch_size: 4,
       },
     });
@@ -1565,8 +2001,8 @@ btnPause.addEventListener('pointerdown', async () => {
 
 function promptCancelExport() {
   openConfirm({
-    title: '放弃当前导出？',
-    body: `已完成的 ${Math.round(session.progressPct)}% 进度将不会保存为成片，你可以选择暂停以便稍后继续。`,
+    title: '放弃这次导出？',
+    body: `已渲染的 ${Math.round(session.progressPct)}% 进度不会被保存。你可以先暂停，稍后再继续。`,
     primaryLabel: '放弃导出',
     secondaryLabel: '继续导出',
     onPrimary: async () => {
@@ -1610,10 +2046,213 @@ if (IS_TAURI && tauriEvent) {
   });
 }
 
+const aboutModal = document.getElementById('aboutModal');
+const aboutEnvText = document.getElementById('aboutEnvText');
+
+function openAboutModal() {
+  setModelMenuOpen(false);
+  aboutModal.classList.remove('closed');
+  aboutModal.classList.add('open');
+  pollResources();
+}
+function closeAboutModal() {
+  aboutModal.classList.remove('open');
+  aboutModal.classList.add('closed');
+}
+async function openExternalUrl(url) {
+  if (!url) return;
+  if (IS_TAURI) {
+    try { await invokeCmd('open_external_url', { url }); return; } catch {}
+  }
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+document.getElementById('btnAboutTop').addEventListener('pointerdown', openAboutModal);
+document.getElementById('btnCloseAbout').addEventListener('pointerdown', closeAboutModal);
+aboutModal.addEventListener('pointerdown', (e) => { if (e.target === aboutModal) closeAboutModal(); });
+document.querySelectorAll('[data-open-about]').forEach(el => {
+  el.addEventListener('pointerdown', openAboutModal);
+});
+document.querySelectorAll('[data-open-url]').forEach(el => {
+  el.addEventListener('pointerdown', () => openExternalUrl(el.dataset.openUrl));
+});
+const btnCopyRepo = document.getElementById('btnCopyRepo');
+if (btnCopyRepo) {
+  btnCopyRepo.addEventListener('pointerdown', async () => {
+    const repoUrl = 'https://github.com/tanzhijir-04/cine-mlx';
+    try {
+      await navigator.clipboard.writeText(repoUrl);
+      btnCopyRepo.textContent = '已复制 ✓';
+      setTimeout(() => { btnCopyRepo.textContent = '复制'; }, 1800);
+      showToast('已复制仓库地址到剪贴板', false);
+    } catch {
+      openExternalUrl(repoUrl);
+    }
+  });
+}
+
+// ============================================================================
+// 11.5 SILENT STARTUP UPDATE CHECK & IN-PLACE HOT UPDATER (User Can Decline)
+// ============================================================================
+const SKIPPED_VER_KEY = 'cine_upscale_skipped_version';
+const updateModal = document.getElementById('updateModal');
+const aboutUpdateDot = document.getElementById('aboutUpdateDot');
+const aboutUpdateStatus = document.getElementById('aboutUpdateStatus');
+const btnCheckUpdate = document.getElementById('btnCheckUpdate');
+const updateVersionBadge = document.getElementById('updateVersionBadge');
+const updateSubLine = document.getElementById('updateSubLine');
+const updateNotesBox = document.getElementById('updateNotesBox');
+const updateProgressBox = document.getElementById('updateProgressBox');
+const updateProgressText = document.getElementById('updateProgressText');
+const updateProgressMeta = document.getElementById('updateProgressMeta');
+const updateProgressBar = document.getElementById('updateProgressBar');
+const updateIdleActions = document.getElementById('updateIdleActions');
+const updateBusyActions = document.getElementById('updateBusyActions');
+const btnStartUpdate = document.getElementById('btnStartUpdate');
+
+let latestUpdateInfo = null;
+let updateInProgress = false;
+
+function openUpdateModal(info) {
+  if (!info) return;
+  latestUpdateInfo = info;
+  updateVersionBadge.textContent = `v${info.latest_version}`;
+  const sizeStr = info.dmg_size_bytes > 0
+    ? ` · 安装包约 ${(info.dmg_size_bytes / (1024 * 1024)).toFixed(0)} MB`
+    : '';
+  updateSubLine.textContent = info.dmg_url
+    ? `当前 v${info.current_version}${sizeStr} · 下载后自动替换并重启`
+    : `当前 v${info.current_version} · 点击前往 GitHub 下载新版`;
+  const notes = (info.release_notes || '').trim();
+  updateNotesBox.textContent = notes || '本次更新包含性能优化与体验改进。';
+  btnStartUpdate.textContent = info.dmg_url ? '立即更新并重启' : '前往下载页';
+
+  updateProgressBox.classList.add('hidden');
+  updateBusyActions.classList.add('hidden');
+  updateIdleActions.classList.remove('hidden');
+  updateProgressBar.style.width = '0%';
+
+  closeAboutModal();
+  updateModal.classList.remove('closed');
+  updateModal.classList.add('open');
+}
+
+function closeUpdateModal() {
+  if (updateInProgress) return;
+  updateModal.classList.remove('open');
+  updateModal.classList.add('closed');
+}
+
+async function runUpdateCheck(silent = true) {
+  if (!IS_TAURI) return;
+  if (!silent && btnCheckUpdate) {
+    btnCheckUpdate.disabled = true;
+    btnCheckUpdate.textContent = '检查中…';
+    if (aboutUpdateStatus) aboutUpdateStatus.textContent = '正在连接 GitHub…';
+  }
+  try {
+    const info = await invokeCmd('check_app_update');
+    if (info.has_update) {
+      latestUpdateInfo = info;
+      if (aboutUpdateDot) aboutUpdateDot.classList.remove('hidden');
+      if (aboutUpdateStatus) aboutUpdateStatus.textContent = `发现新版本 v${info.latest_version}`;
+      const skipped = localStorage.getItem(SKIPPED_VER_KEY);
+      if (!silent || skipped !== info.latest_version) {
+        openUpdateModal(info);
+      }
+    } else {
+      if (aboutUpdateDot) aboutUpdateDot.classList.add('hidden');
+      if (aboutUpdateStatus) aboutUpdateStatus.textContent = `已是最新版本 (v${info.current_version})`;
+      if (!silent) {
+        showToast(`当前已是最新版本（v${info.current_version}）`, false);
+      }
+    }
+  } catch (err) {
+    if (!silent) {
+      if (aboutUpdateStatus) aboutUpdateStatus.textContent = '暂时连不上更新服务器';
+      showError('暂时连不上 GitHub 更新服务器。请检查网络或稍后再试。', '重试', () => runUpdateCheck(false));
+    }
+  } finally {
+    if (!silent && btnCheckUpdate) {
+      btnCheckUpdate.disabled = false;
+      btnCheckUpdate.textContent = '检查更新';
+    }
+  }
+}
+
+if (btnCheckUpdate) {
+  btnCheckUpdate.addEventListener('pointerdown', () => runUpdateCheck(false));
+}
+document.getElementById('btnCloseUpdate')?.addEventListener('pointerdown', closeUpdateModal);
+document.getElementById('btnLaterUpdate')?.addEventListener('pointerdown', closeUpdateModal);
+document.getElementById('btnSkipVersion')?.addEventListener('pointerdown', () => {
+  if (latestUpdateInfo?.latest_version) {
+    localStorage.setItem(SKIPPED_VER_KEY, latestUpdateInfo.latest_version);
+    showToast(`已跳过 v${latestUpdateInfo.latest_version}，之后可在「关于」中手动更新`, false);
+  }
+  closeUpdateModal();
+});
+updateModal?.addEventListener('pointerdown', (e) => {
+  if (e.target === updateModal && !updateInProgress) closeUpdateModal();
+});
+
+btnStartUpdate?.addEventListener('pointerdown', async () => {
+  if (!latestUpdateInfo || updateInProgress) return;
+  if (!latestUpdateInfo.dmg_url) {
+    openExternalUrl(latestUpdateInfo.release_url);
+    closeUpdateModal();
+    return;
+  }
+  updateInProgress = true;
+  updateIdleActions.classList.add('hidden');
+  updateProgressBox.classList.remove('hidden');
+  updateBusyActions.classList.remove('hidden');
+  updateProgressText.textContent = '正在连接更新服务器…';
+  updateProgressMeta.textContent = '0%';
+  updateProgressBar.style.width = '2%';
+
+  try {
+    await invokeCmd('start_app_update', {
+      dmgUrl: latestUpdateInfo.dmg_url,
+      version: latestUpdateInfo.latest_version,
+    });
+  } catch (err) {
+    updateInProgress = false;
+    updateProgressBox.classList.add('hidden');
+    updateBusyActions.classList.add('hidden');
+    updateIdleActions.classList.remove('hidden');
+    showError(`自动更新未能完成：${err}。你可以重试或前往 GitHub 手动下载。`, '前往下载页', () => openExternalUrl(latestUpdateInfo.release_url));
+  }
+});
+
+document.getElementById('btnCancelUpdate')?.addEventListener('pointerdown', async () => {
+  try { await invokeCmd('cancel_app_update'); } catch {}
+});
+
+if (IS_TAURI && tauriEvent) {
+  tauriEvent.listen('update-progress', (ev) => {
+    const p = ev.payload;
+    if (!p) return;
+    if (p.stage === 'cancelled') {
+      updateInProgress = false;
+      updateProgressBox.classList.add('hidden');
+      updateBusyActions.classList.add('hidden');
+      updateIdleActions.classList.remove('hidden');
+      showToast('已取消软件更新', false);
+      return;
+    }
+    updateProgressBar.style.width = `${Math.min(100, Math.max(2, p.percent)).toFixed(1)}%`;
+    updateProgressText.textContent = p.message;
+    updateProgressMeta.textContent = p.stage === 'downloading' && p.speed_mbps > 0.05
+      ? `${Math.round(p.percent)}% · ${p.speed_mbps.toFixed(1)} MB/s`
+      : `${Math.round(p.percent)}%`;
+  });
+}
+
 // Keyboard shortcuts
 window.addEventListener('keydown', (e) => {
   if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
-  if (e.key === 'Escape') { closeConfirm(); closeModelModal(); closeMonitor(); setModelMenuOpen(false); return; }
+  if (e.key === 'Escape') { closeConfirm(); closeModelModal(); closeMonitor(); closeAboutModal(); closeUpdateModal(); setModelMenuOpen(false); setVfiModelMenuOpen(false); return; }
   if (e.key === 'm' || e.key === 'M') {
     monitorModal.classList.contains('open') ? closeMonitor() : openMonitor();
     return;
@@ -1663,4 +2302,5 @@ window.addEventListener('resize', () => {
 // Boot
 refreshModels();
 pollResources();
+setTimeout(() => runUpdateCheck(true), 2500);
 requestAnimationFrame(tick);

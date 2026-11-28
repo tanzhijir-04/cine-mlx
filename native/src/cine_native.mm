@@ -1,4 +1,5 @@
 #import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -86,6 +87,9 @@ struct FusedPostParams {
     uint32_t frame_seed;
     uint32_t chroma_sub_y;
     int32_t view_mode;
+    int32_t use_ai_gainmap;
+    float ai_log2_peak;
+    int32_t bit_depth_8;
 };
 
 // ============================================================================
@@ -423,7 +427,240 @@ struct UnifiedMlxVSR {
     }
 };
 
-// Shared cached Metal runtime & VSR model (instant slider updates in live preview!)
+// ============================================================================
+// Native C++ MLX Neural Inverse Tone Mapping Engine: GMNet (ICLR 2025, BF16)
+// Dual-branch Global Luminance Estimation + Local Contrast Restoration
+// Predicts physical HDR Gain Map (Linear_HDR = Linear_SDR * 2^(qgm * log2(peak)))
+// Uses native bfloat16 (FP32 exponent range -> zero overflow, half VRAM!)
+// ============================================================================
+static mx::array relu_bf16(const mx::array& x) {
+    return mx::maximum(x, mx::array(0.0f, mx::bfloat16));
+}
+
+static mx::array adaptive_avg_pool2d_3x3(const mx::array& x) {
+    int B = x.shape(0), H = x.shape(1), W = x.shape(2), C = x.shape(3);
+    std::vector<mx::array> rows;
+    rows.reserve(3);
+    for (int i = 0; i < 3; ++i) {
+        int h0 = (i * H) / 3;
+        int h1 = (int)std::ceil(double((i + 1) * H) / 3.0);
+        std::vector<mx::array> cols;
+        cols.reserve(3);
+        for (int j = 0; j < 3; ++j) {
+            int w0 = (j * W) / 3;
+            int w1 = (int)std::ceil(double((j + 1) * W) / 3.0);
+            mx::array patch = mx::slice(x, {0, h0, w0, 0}, {B, h1, w1, C});
+            cols.push_back(mx::mean(patch, {1, 2}, /*keepdims=*/true));
+        }
+        rows.push_back(mx::concatenate(cols, 2));
+    }
+    return mx::concatenate(rows, 1);
+}
+
+static mx::array pixel_shuffle_2x_nhwc(const mx::array& x) {
+    int B = x.shape(0), H = x.shape(1), W = x.shape(2), C4 = x.shape(3);
+    int C = C4 / 4;
+    mx::array r = mx::reshape(x, {B, H, W, C, 2, 2});
+    r = mx::transpose(r, {0, 1, 4, 2, 5, 3});
+    return mx::reshape(r, {B, H * 2, W * 2, C});
+}
+
+static void resize_fp16_rgb_to_f32(
+    const __fp16* src, uint32_t srcW, uint32_t srcH,
+    float* dst, uint32_t dstW, uint32_t dstH
+) {
+    float sx = float(srcW) / float(dstW);
+    float sy = float(srcH) / float(dstH);
+    for (uint32_t y = 0; y < dstH; ++y) {
+        float fy = std::clamp((float(y) + 0.5f) * sy - 0.5f, 0.0f, float(srcH - 1));
+        uint32_t y0 = uint32_t(std::floor(fy));
+        uint32_t y1 = std::min(y0 + 1u, srcH - 1u);
+        float wy = fy - float(y0);
+        for (uint32_t x = 0; x < dstW; ++x) {
+            float fx = std::clamp((float(x) + 0.5f) * sx - 0.5f, 0.0f, float(srcW - 1));
+            uint32_t x0 = uint32_t(std::floor(fx));
+            uint32_t x1 = std::min(x0 + 1u, srcW - 1u);
+            float wx = fx - float(x0);
+            size_t i00 = (size_t(y0) * srcW + x0) * 3;
+            size_t i10 = (size_t(y0) * srcW + x1) * 3;
+            size_t i01 = (size_t(y1) * srcW + x0) * 3;
+            size_t i11 = (size_t(y1) * srcW + x1) * 3;
+            size_t di = (size_t(y) * dstW + x) * 3;
+            for (int c = 0; c < 3; ++c) {
+                float a = float(src[i00 + c]) * (1.0f - wx) + float(src[i10 + c]) * wx;
+                float b = float(src[i01 + c]) * (1.0f - wx) + float(src[i11 + c]) * wx;
+                dst[di + c] = std::clamp(a * (1.0f - wy) + b * wy, 0.0f, 1.0f);
+            }
+        }
+    }
+}
+
+struct UnifiedMlxGMNet {
+    bool loaded = false;
+    std::string loaded_path;
+    std::string display_name = "gmnet-bf16-mlx";
+    std::unordered_map<std::string, mx::array> w;
+    std::function<std::vector<mx::array>(const std::vector<mx::array>&)> compiled_fn;
+
+    bool load(const std::string& weights_path) {
+        if (weights_path.empty()) return false;
+        if (loaded && loaded_path == weights_path) return true;
+
+        std::ifstream f(weights_path);
+        if (!f.good()) return false;
+        f.close();
+
+        try {
+            auto [raw, meta] = mx::load_safetensors(weights_path);
+            if (!raw.count("down1.conv.0.weight") || !raw.count("conv_last.weight")) {
+                return false;
+            }
+            std::unordered_map<std::string, mx::array> bf;
+            std::vector<mx::array> to_eval;
+            to_eval.reserve(raw.size());
+            for (const auto& [k, v] : raw) {
+                mx::array a = mx::astype(v, mx::bfloat16);
+                to_eval.push_back(a);
+                bf.emplace(k, std::move(a));
+            }
+            mx::eval(to_eval);
+            w = std::move(bf);
+            loaded = true;
+            loaded_path = weights_path;
+            display_name = (weights_path.find("cinema") != std::string::npos ||
+                            weights_path.find("synthetic") != std::string::npos)
+                ? "gmnet-cinema-bf16-mlx"
+                : "gmnet-realworld-bf16-mlx";
+
+            auto weights_ptr = std::make_shared<std::unordered_map<std::string, mx::array>>(w);
+            compiled_fn = mx::compile(
+                [weights_ptr](const std::vector<mx::array>& inputs) -> std::vector<mx::array> {
+                    const auto& wt = *weights_ptr;
+                    auto conv = [&](const mx::array& x, const std::string& pfx, int stride = 1, int pad = 1) -> mx::array {
+                        mx::array y = mx::conv2d(x, wt.at(pfx + ".weight"), {stride, stride}, {pad, pad});
+                        auto it = wt.find(pfx + ".bias");
+                        if (it != wt.end()) y = y + it->second;
+                        return y;
+                    };
+                    auto down_conv = [&](mx::array x, const std::string& pfx) -> mx::array {
+                        x = relu_bf16(conv(x, pfx + ".conv.0", 2, 1));
+                        x = relu_bf16(conv(x, pfx + ".conv.2", 1, 1));
+                        x = relu_bf16(conv(x, pfx + ".conv.4", 1, 1));
+                        return x;
+                    };
+                    auto res_layer = [&](mx::array x, const std::string& pfx, int cnt) -> mx::array {
+                        for (int i = 0; i < cnt; ++i) {
+                            std::string bp = pfx + "." + std::to_string(i);
+                            mx::array o = relu_bf16(conv(x, bp + ".conv1", 1, 1));
+                            o = conv(o, bp + ".conv2", 1, 1);
+                            x = x + o;
+                        }
+                        return x;
+                    };
+                    auto sq_module = [&](mx::array x, const std::string& pfx, int sz) -> mx::array {
+                        if (sz == 1) {
+                            x = mx::mean(x, {1, 2}, /*keepdims=*/true);
+                        } else {
+                            x = adaptive_avg_pool2d_3x3(x);
+                        }
+                        x = relu_bf16(conv(x, pfx + ".conv.0", 1, 0));
+                        x = relu_bf16(conv(x, pfx + ".conv.2", 1, 0));
+                        x = conv(x, pfx + ".conv.4", 1, 0);
+                        return x;
+                    };
+
+                    mx::array x_lq = inputs[0];
+                    mx::array x_thumb = inputs[1];
+
+                    // Global branch (256x256 thumbnail)
+                    mx::array y = down_conv(x_thumb, "down1");
+                    y = down_conv(y, "down2");
+                    y = res_layer(y, "res_y", 5);
+
+                    mx::array kernel = sq_module(y, "sq_ker", 3);   // (1, 3, 3, 64)
+                    mx::array cse    = sq_module(y, "sq_chn", 1);   // (1, 1, 1, 64)
+                    mx::array qmax   = sq_module(y, "sq_qmax", 1);  // (1, 1, 1, 1)
+
+                    // Local branch
+                    mx::array x = down_conv(x_lq, "down_x");
+                    x = res_layer(x, "res1", 5);
+
+                    // Dynamic depthwise 3x3 conv predicted by global branch
+                    int C = x.shape(3);
+                    mx::array k0 = mx::reshape(kernel, {3, 3, C});
+                    mx::array w_dw = mx::reshape(mx::transpose(k0, {2, 0, 1}), {C, 3, 3, 1});
+                    mx::array mask = mx::conv2d(x, w_dw, {1, 1}, {1, 1}, {1, 1}, C);
+                    mask = relu_bf16(conv(mask, "mask_est.0", 1, 1));
+                    mask = mx::sigmoid(conv(mask, "mask_est.2", 1, 1));
+                    x = x * mask;
+
+                    x = res_layer(x, "res2", 5);
+                    x = x * mx::sigmoid(cse);
+
+                    x = res_layer(x, "res3", 5);
+                    mx::array out = relu_bf16(pixel_shuffle_2x_nhwc(conv(x, "upconv", 1, 1)));
+                    out = conv(relu_bf16(conv(out, "HRconv", 1, 1)), "conv_last", 1, 1);
+                    mx::array qgm = mx::clip(qmax * out, mx::array(0.0f, mx::bfloat16), mx::array(1.0f, mx::bfloat16));
+                    return {mx::astype(qgm, mx::float32)};
+                },
+                /*shapeless=*/false
+            );
+            return true;
+        } catch (...) {
+            loaded = false;
+            loaded_path.clear();
+            w.clear();
+            return false;
+        }
+    }
+
+    // Run GMNet on one FP16 RGB frame -> writes float32 Gain Map [0..1] into outGainMap (outW x outH)
+    // Returns peak predicted Gain Map value in [0..1]
+    float infer_frame(
+        const __fp16* srcFp16, uint32_t srcW, uint32_t srcH,
+        int itm_mode,
+        std::vector<float>& outGainMap, uint32_t& outW, uint32_t& outH
+    ) {
+        // Choose Gain Map inference resolution:
+        // mode 1 (fast): 1/4 scale (capped to max width 640, min 240 -> ~18-25 fps on 1080p, ~5-8 fps on 4K!)
+        // mode 2 (fine): 1/2 scale (capped to max width 960, min 320 -> crispest local detail)
+        uint32_t div = (itm_mode >= 2) ? 2u : 4u;
+        uint32_t maxW = (itm_mode >= 2) ? 960u : 640u;
+        uint32_t minW = (itm_mode >= 2) ? 320u : 240u;
+
+        uint32_t lw = std::max(minW, std::min(maxW, srcW / div));
+        lw = std::min(lw, srcW);
+        uint32_t lh = std::max(16u, uint32_t(std::round(double(lw) * double(srcH) / double(std::max(1u, srcW)))));
+        lw = std::max(16u, lw & ~1u);
+        lh = std::max(16u, lh & ~1u);
+
+        std::vector<float> thumbBuf(256u * 256u * 3u);
+        std::vector<float> lqBuf(size_t(lw) * size_t(lh) * 3u);
+        resize_fp16_rgb_to_f32(srcFp16, srcW, srcH, thumbBuf.data(), 256, 256);
+        resize_fp16_rgb_to_f32(srcFp16, srcW, srcH, lqBuf.data(), lw, lh);
+
+        mx::array x_lq = mx::astype(mx::array(lqBuf.data(), {1, int(lh), int(lw), 3}, mx::float32), mx::bfloat16);
+        mx::array x_th = mx::astype(mx::array(thumbBuf.data(), {1, 256, 256, 3}, mx::float32), mx::bfloat16);
+
+        mx::array qgm = compiled_fn({x_lq, x_th})[0];
+        mx::eval(qgm);
+
+        outH = uint32_t(qgm.shape(1));
+        outW = uint32_t(qgm.shape(2));
+        size_t n = size_t(outW) * size_t(outH);
+        outGainMap.resize(n);
+        const float* p = qgm.data<float>();
+        float maxV = 0.0f;
+        for (size_t i = 0; i < n; ++i) {
+            float v = std::isfinite(p[i]) ? std::clamp(p[i], 0.0f, 1.0f) : 0.0f;
+            outGainMap[i] = v;
+            if (v > maxV) maxV = v;
+        }
+        return maxV;
+    }
+};
+
+// Shared cached Metal runtime & VSR/ITM models (instant slider updates in live preview!)
 struct MetalRuntime {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
@@ -605,12 +842,15 @@ struct PyramidVfiContext {
 };
 
 struct PreviewCache {
-    std::string key; // input_path | quantized time | weights_path | use_realesrgan
+    std::string key; // input_path | quantized time | enable_vsr | weights_path | itm_mode | itm_weights_path
     uint32_t src_w = 0, src_h = 0;
     uint32_t sr_w = 0, sr_h = 0;
     uint32_t illum_w = 0, illum_h = 0;
     float ema_hi = 0.85f;
+    int32_t use_ai_gainmap = 0;
+    float ai_peak_qgm = 0.0f;
     std::string vsr_used;
+    std::string itm_used;
     id<MTLBuffer> beforeFp16 = nil;
     id<MTLBuffer> srFp16 = nil;
     id<MTLBuffer> illumBuf = nil;
@@ -619,6 +859,7 @@ struct PreviewCache {
 std::mutex g_engine_mtx;
 MetalRuntime g_metal;
 UnifiedMlxVSR g_vsr;
+UnifiedMlxGMNet g_gmnet;
 PreviewCache g_preview_cache;
 
 static bool detect_scene_cut_fp16(const __fp16* a, const __fp16* b, uint32_t w, uint32_t h) {
@@ -662,6 +903,7 @@ struct WorkBatch {
     std::vector<CMTime> pts;
     std::vector<float> ema_hi;
     std::vector<uint32_t> frame_idx;
+    std::vector<uint8_t> is_cut;
 };
 
 std::atomic<bool> g_cancel_requested{false};
@@ -748,6 +990,7 @@ extern "C" void cine_native_shutdown(void) {
         @autoreleasepool {
             g_preview_cache = PreviewCache{};
             g_vsr = UnifiedMlxVSR{};
+            g_gmnet = UnifiedMlxGMNet{};
             g_metal = MetalRuntime{};
             mx::clear_cache();
             mx::reset_peak_memory();
@@ -780,9 +1023,13 @@ extern "C" int32_t cine_native_render_preview(
         id<MTLDevice> device = g_metal.device;
         id<MTLCommandQueue> queue = g_metal.queue;
 
-        std::string wpath = (params->use_realesrgan && params->weights_path) ? params->weights_path : "";
+        std::string wpath = (params->enable_vsr && params->use_realesrgan && params->weights_path) ? params->weights_path : "";
+        std::string itmPath = (params->enable_color && params->itm_mode > 0 && params->itm_weights_path) ? params->itm_weights_path : "";
+        int effectiveItmMode = (params->enable_color && !itmPath.empty()) ? params->itm_mode : 0;
         int timeBucket = int(std::round(params->time_sec * 10.0));
-        std::string cacheKey = std::string(params->input_path) + "|" + std::to_string(timeBucket) + "|" + wpath;
+        std::string cacheKey = std::string(params->input_path) + "|" + std::to_string(timeBucket)
+            + "|vsr=" + std::to_string(params->enable_vsr ? 1 : 0) + "|" + wpath
+            + "|itm=" + std::to_string(effectiveItmMode) + "|" + itmPath;
 
         bool cacheHit = (g_preview_cache.key == cacheKey && g_preview_cache.srFp16 != nil && g_preview_cache.beforeFp16 != nil);
 
@@ -836,12 +1083,12 @@ extern "C" int32_t cine_native_render_preview(
 
             float emaHi = estimate_highlight_anchor_fp16(dst16, srcW, srcH);
 
-            // Run REAL MLX C++ Super-Resolution Model (SRVGGNetCompact OR RRDBNet 23B / 6B!)
+            // Run REAL MLX C++ Super-Resolution Model (ONLY when enable_vsr == 1!)
             uint32_t srW = srcW, srH = srcH;
             id<MTLBuffer> srBuf = beforeBuf;
-            std::string usedName = "metal-catmull-rom-detail";
+            std::string usedName = params->enable_vsr ? "metal-catmull-rom-detail" : "passthrough (VSR off)";
 
-            if (!wpath.empty() && g_vsr.load(wpath)) {
+            if (params->enable_vsr && !wpath.empty() && g_vsr.load(wpath)) {
                 mx::array inArr(
                     beforeBuf.contents,
                     {1, int(srcH), int(srcW), 3},
@@ -858,12 +1105,29 @@ extern "C" int32_t cine_native_render_preview(
                 usedName = g_vsr.display_name;
             }
 
-            // Build spatial illumination map on Metal GPU (1/8 resolution)
-            uint32_t illumW = std::max(16u, srW / 8u);
-            uint32_t illumH = std::max(16u, srH / 8u);
-            id<MTLBuffer> illumBuf = [device newBufferWithLength:size_t(illumW) * size_t(illumH) * sizeof(float)
-                                                         options:MTLResourceStorageModeShared];
-            {
+            // Build AI Neural HDR Gain Map (GMNet BF16) OR Metal Spatial Illumination Map
+            uint32_t illumW = 0, illumH = 0;
+            id<MTLBuffer> illumBuf = nil;
+            int32_t usedAiGainMap = 0;
+            float aiPeakQgm = 0.0f;
+            std::string itmUsedName = params->enable_color ? "metal-spatial-itm" : "passthrough (Color off)";
+
+            if (effectiveItmMode > 0 && g_gmnet.load(itmPath)) {
+                std::vector<float> gmData;
+                aiPeakQgm = g_gmnet.infer_frame(
+                    static_cast<const __fp16*>(srBuf.contents), srW, srH,
+                    effectiveItmMode, gmData, illumW, illumH
+                );
+                illumBuf = [device newBufferWithLength:gmData.size() * sizeof(float)
+                                               options:MTLResourceStorageModeShared];
+                std::memcpy(illumBuf.contents, gmData.data(), gmData.size() * sizeof(float));
+                usedAiGainMap = 1;
+                itmUsedName = g_gmnet.display_name + (effectiveItmMode >= 2 ? " (1/2)" : " (1/4)");
+            } else {
+                illumW = std::max(16u, srW / 8u);
+                illumH = std::max(16u, srH / 8u);
+                illumBuf = [device newBufferWithLength:size_t(illumW) * size_t(illumH) * sizeof(float)
+                                               options:MTLResourceStorageModeShared];
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                 [enc setComputePipelineState:g_metal.psoIllum];
@@ -887,16 +1151,19 @@ extern "C" int32_t cine_native_render_preview(
             g_preview_cache.illum_w = illumW;
             g_preview_cache.illum_h = illumH;
             g_preview_cache.ema_hi = emaHi;
+            g_preview_cache.use_ai_gainmap = usedAiGainMap;
+            g_preview_cache.ai_peak_qgm = aiPeakQgm;
             g_preview_cache.vsr_used = usedName;
+            g_preview_cache.itm_used = itmUsedName;
             g_preview_cache.beforeFp16 = beforeBuf;
             g_preview_cache.srFp16 = srBuf;
             g_preview_cache.illumBuf = illumBuf;
         }
 
-        // Choose crisp display resolution (up to preview_max_width, e.g. 1280px, preserving aspect ratio)
+        // Choose crisp display resolution (up to preview_max_width, e.g. 1440px, preserving aspect ratio)
         uint32_t maxW = std::max(320u, params->preview_max_width);
         uint32_t outW = std::min(g_preview_cache.sr_w, maxW);
-        if (outW < g_preview_cache.src_w) outW = std::min(g_preview_cache.src_w * 2u, maxW);
+        if (params->enable_vsr && outW < g_preview_cache.src_w) outW = std::min(g_preview_cache.src_w * 2u, maxW);
         uint32_t outH = std::max(2u, uint32_t(std::round(double(outW) * double(g_preview_cache.src_h) / double(g_preview_cache.src_w))));
         outW &= ~1u;
         outH &= ~1u;
@@ -908,7 +1175,13 @@ extern "C" int32_t cine_native_render_preview(
         MTLSize tg = MTLSizeMake(16, 16, 1);
         MTLSize gr = MTLSizeMake((outW + 15) / 16, (outH + 15) / 16, 1);
 
-        // Render AFTER (True Super-Resolved + Spatial SDR-to-HDR/Log) and BEFORE (Original SDR resized) in ONE command buffer!
+        float peakMult = (params->itm_peak_mult > 1.0f) ? params->itm_peak_mult : 5.0f;
+        float log2Peak = std::log2(peakMult);
+        int32_t effColor = params->enable_color ? params->color_space : 4;
+        float effItmStr = params->enable_color ? params->itm_strength : 0.0f;
+        float effGrain = params->enable_color ? params->grain : 0.0f;
+
+        // Render AFTER (True Super-Resolved + AI/Metal SDR-to-HDR/Log) and BEFORE (Original SDR resized) in ONE command buffer!
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         {
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -923,14 +1196,17 @@ extern "C" int32_t cine_native_render_preview(
             fpAfter.illum_w = g_preview_cache.illum_w;
             fpAfter.illum_h = g_preview_cache.illum_h;
             fpAfter.batch_offset_elems = 0;
-            fpAfter.color_space = params->color_space;
-            fpAfter.itm_strength = params->itm_strength;
+            fpAfter.color_space = effColor;
+            fpAfter.itm_strength = effItmStr;
             fpAfter.ema_hi = g_preview_cache.ema_hi;
-            fpAfter.grain = params->grain;
-            fpAfter.fast_detail = (g_preview_cache.vsr_used == "metal-catmull-rom-detail") ? 0.38f : 0.0f;
+            fpAfter.grain = effGrain;
+            fpAfter.fast_detail = (params->enable_vsr && g_preview_cache.vsr_used == "metal-catmull-rom-detail") ? 0.38f : 0.0f;
             fpAfter.frame_seed = uint32_t(timeBucket + 7);
             fpAfter.chroma_sub_y = 2;
-            fpAfter.view_mode = params->view_mode;
+            fpAfter.view_mode = params->enable_color ? params->view_mode : 0;
+            fpAfter.use_ai_gainmap = (params->enable_color && g_preview_cache.use_ai_gainmap) ? 1 : 0;
+            fpAfter.ai_log2_peak = log2Peak;
+            fpAfter.bit_depth_8 = 0;
 
             [enc setBuffer:g_preview_cache.srFp16 offset:0 atIndex:0];
             [enc setBuffer:g_preview_cache.illumBuf offset:0 atIndex:1];
@@ -947,6 +1223,7 @@ extern "C" int32_t cine_native_render_preview(
             fpBefore.grain = 0.0f;
             fpBefore.fast_detail = 0.0f;
             fpBefore.view_mode = 0;
+            fpBefore.use_ai_gainmap = 0;
 
             [enc setBuffer:g_preview_cache.beforeFp16 offset:0 atIndex:0];
             [enc setBuffer:g_preview_cache.illumBuf offset:0 atIndex:1];
@@ -964,12 +1241,17 @@ extern "C" int32_t cine_native_render_preview(
         out_result->sr_width = g_preview_cache.sr_w;
         out_result->sr_height = g_preview_cache.sr_h;
         out_result->cache_hit = cacheHit ? 1 : 0;
+        out_result->ai_peak_ev = (params->enable_color && g_preview_cache.use_ai_gainmap)
+            ? (g_preview_cache.ai_peak_qgm * log2Peak * effItmStr)
+            : 0.0f;
         out_result->rgba_bytes = rgbaBytes;
         out_result->rgba_before = static_cast<uint8_t*>(std::malloc(rgbaBytes));
         out_result->rgba_after = static_cast<uint8_t*>(std::malloc(rgbaBytes));
         std::memcpy(out_result->rgba_before, beforeRgbaBuf.contents, rgbaBytes);
         std::memcpy(out_result->rgba_after, afterRgbaBuf.contents, rgbaBytes);
         std::snprintf(out_result->vsr_used, sizeof(out_result->vsr_used), "%s", g_preview_cache.vsr_used.c_str());
+        std::snprintf(out_result->itm_used, sizeof(out_result->itm_used), "%s",
+                      params->enable_color ? g_preview_cache.itm_used.c_str() : "passthrough (Color off)");
 
         auto t1 = std::chrono::steady_clock::now();
         out_result->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1022,12 +1304,26 @@ extern "C" int32_t cine_native_enhance(
             return fail("CVMetalTextureCacheCreate failed");
         }
 
+        bool enableVsr = (params->enable_vsr != 0);
+        bool enableVfi = (params->enable_vfi != 0);
+        bool enableColor = (params->enable_color != 0);
+
         bool useEsrgan = false;
-        if (params->use_realesrgan && params->weights_path && params->weights_path[0] != '\0') {
+        if (enableVsr && params->use_realesrgan && params->weights_path && params->weights_path[0] != '\0') {
             useEsrgan = g_vsr.load(params->weights_path);
         }
         std::snprintf(out_result->vsr_used, sizeof(out_result->vsr_used), "%s",
-                      useEsrgan ? g_vsr.display_name.c_str() : "metal-catmull-rom-detail");
+                      !enableVsr ? "passthrough (VSR off)"
+                                 : (useEsrgan ? g_vsr.display_name.c_str() : "metal-catmull-rom-detail"));
+
+        bool useGmnet = false;
+        if (enableColor && params->itm_mode > 0 && params->itm_weights_path && params->itm_weights_path[0] != '\0') {
+            useGmnet = g_gmnet.load(params->itm_weights_path);
+        }
+        std::snprintf(out_result->itm_used, sizeof(out_result->itm_used), "%s",
+                      !enableColor ? "passthrough (Color off)"
+                                   : (useGmnet ? (g_gmnet.display_name + (params->itm_mode >= 2 ? " (1/2)" : " (1/4)")).c_str()
+                                               : "metal-spatial-itm"));
 
         NSURL* inUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:params->input_path]];
         AVURLAsset* asset = [AVURLAsset URLAssetWithURL:inUrl options:nil];
@@ -1036,17 +1332,22 @@ extern "C" int32_t cine_native_enhance(
         if (videoTracks.count == 0) { CFRelease(texCache); return fail("No video track found in input file"); }
         AVAssetTrack* videoTrack = videoTracks.firstObject;
         NSArray<AVAssetTrack*>* audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-        AVAssetTrack* audioTrack = audioTracks.count > 0 ? audioTracks.firstObject : nil;
+        AVAssetTrack* audioTrack = (audioTracks.count > 0 && params->audio_mode != 2) ? audioTracks.firstObject : nil;
 
         CGSize natSize = videoTrack.naturalSize;
         CGRect transformed = CGRectApplyAffineTransform(CGRectMake(0, 0, natSize.width, natSize.height), videoTrack.preferredTransform);
         uint32_t srcW = uint32_t(std::round(std::fabs(transformed.size.width)));
         uint32_t srcH = uint32_t(std::round(std::fabs(transformed.size.height)));
         if (srcW == 0 || srcH == 0) { srcW = uint32_t(natSize.width); srcH = uint32_t(natSize.height); }
+        uint32_t outW = enableVsr ? (params->target_width & ~1u) : (srcW & ~1u);
+        uint32_t outH = enableVsr ? (params->target_height & ~1u) : (srcH & ~1u);
+        if (outW < 2) outW = srcW & ~1u;
+        if (outH < 2) outH = srcH & ~1u;
+
         double srcFps = videoTrack.nominalFrameRate > 0 ? double(videoTrack.nominalFrameRate) : 30.0;
         double durationSec = CMTimeGetSeconds(asset.duration);
-        double targetFps = (params->target_fps > 0.5) ? std::clamp(params->target_fps, 1.0, 240.0) : srcFps;
-        bool needVfi = std::fabs(targetFps - srcFps) > 0.25;
+        double targetFps = (enableVfi && params->target_fps > 0.5) ? std::clamp(params->target_fps, 1.0, 240.0) : srcFps;
+        bool needVfi = enableVfi && (std::fabs(targetFps - srcFps) > 0.25);
         uint32_t expectedOutFrames = std::max(1u, uint32_t(std::round(durationSec * targetFps)));
         g_frames_total.store(expectedOutFrames);
 
@@ -1066,9 +1367,32 @@ extern "C" int32_t cine_native_enhance(
         videoOut.alwaysCopiesSampleData = NO;
         [reader addOutput:videoOut];
 
+        bool isProRes = (params->codec == 1 || params->codec == 2 || params->codec == 3);
+        bool useMp4 = (params->container == 1) && !isProRes;
+        AVFileType fileType = useMp4 ? AVFileTypeMPEG4 : AVFileTypeQuickTimeMovie;
+
+        // Audio decode settings: passthrough vs re-encode AAC 320kbps
+        bool reencodeAudioAac = (params->audio_mode == 1);
+        if (audioTrack && !reencodeAudioAac && useMp4) {
+            // MP4 container cannot mux raw LPCM audio; gracefully switch to AAC 320kbps
+            CMFormatDescriptionRef afmt = (__bridge CMFormatDescriptionRef)audioTrack.formatDescriptions.firstObject;
+            if (afmt) {
+                FourCharCode sub = CMFormatDescriptionGetMediaSubType(afmt);
+                if (sub == kAudioFormatLinearPCM) reencodeAudioAac = true;
+            }
+        }
         AVAssetReaderTrackOutput* audioOut = nil;
         if (audioTrack) {
-            audioOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:audioTrack outputSettings:nil];
+            NSDictionary* audioDecSettings = reencodeAudioAac
+                ? @{
+                    AVFormatIDKey: @(kAudioFormatLinearPCM),
+                    AVLinearPCMBitDepthKey: @16,
+                    AVLinearPCMIsBigEndianKey: @NO,
+                    AVLinearPCMIsFloatKey: @NO,
+                    AVLinearPCMIsNonInterleaved: @NO,
+                }
+                : nil;
+            audioOut = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:audioTrack outputSettings:audioDecSettings];
             audioOut.alwaysCopiesSampleData = NO;
             [reader addOutput:audioOut];
         }
@@ -1076,27 +1400,29 @@ extern "C" int32_t cine_native_enhance(
         NSURL* outUrl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:params->output_path]];
         [[NSFileManager defaultManager] removeItemAtURL:outUrl error:nil];
 
-        AVAssetWriter* writer = [AVAssetWriter assetWriterWithURL:outUrl fileType:AVFileTypeQuickTimeMovie error:&nsErr];
+        AVAssetWriter* writer = [AVAssetWriter assetWriterWithURL:outUrl fileType:fileType error:&nsErr];
         if (!writer) { CFRelease(texCache); return fail(std::string("AVAssetWriter init failed: ") + nsErr.localizedDescription.UTF8String); }
+
+        int32_t effColorSpace = enableColor ? params->color_space : 4;
+        float effItmStrength = enableColor ? params->itm_strength : 0.0f;
+        float effGrain = enableColor ? params->grain : 0.0f;
+        float log2Peak = std::log2((params->itm_peak_mult > 1.0f) ? params->itm_peak_mult : 5.0f);
 
         // Exact NCLC Color Metadata for True HDR10 PQ / HLG / Apple Log / DWG / Rec.709
         NSDictionary* colorProps = nil;
-        if (params->color_space == 0) {
-            // TRUE HDR10 (Rec.2020 + SMPTE ST.2084 PQ — triggers real XDR HDR brightness on macOS!)
+        if (effColorSpace == 0) {
             colorProps = @{
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_SMPTE_ST_2084_PQ,
             };
-        } else if (params->color_space == 1) {
-            // TRUE HDR HLG (Rec.2020 + BT.2100 HLG)
+        } else if (effColorSpace == 1) {
             colorProps = @{
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_2100_HLG,
             };
-        } else if (params->color_space == 2 || params->color_space == 3) {
-            // Apple Log / DaVinci Wide Gamut
+        } else if (effColorSpace == 2 || effColorSpace == 3) {
             colorProps = @{
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_2020,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_2020,
@@ -1111,38 +1437,88 @@ extern "C" int32_t cine_native_enhance(
         }
 
         NSMutableDictionary* writerSettings = [NSMutableDictionary dictionary];
-        writerSettings[AVVideoWidthKey] = @(params->target_width);
-        writerSettings[AVVideoHeightKey] = @(params->target_height);
+        writerSettings[AVVideoWidthKey] = @(outW);
+        writerSettings[AVVideoHeightKey] = @(outH);
         writerSettings[AVVideoColorPropertiesKey] = colorProps;
 
         OSType outPixFmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
         uint32_t chromaSubY = 2;
+        int32_t bitDepth8 = 0;
 
         if (params->codec == 0) {
             writerSettings[AVVideoCodecKey] = AVVideoCodecTypeHEVC;
-            double qNorm = std::clamp(double(params->quality) / 100.0, 0.05, 1.0);
-            writerSettings[AVVideoCompressionPropertiesKey] = @{
-                AVVideoProfileLevelKey: (id)kVTProfileLevel_HEVC_Main10_AutoLevel,
-                AVVideoQualityKey: @(qNorm),
-                AVVideoExpectedSourceFrameRateKey: @(targetFps),
-                AVVideoAllowFrameReorderingKey: @YES,
-            };
+            NSMutableDictionary* comp = [NSMutableDictionary dictionary];
+            comp[AVVideoExpectedSourceFrameRateKey] = @(targetFps);
+            comp[AVVideoAllowFrameReorderingKey] = @YES;
+            if (params->bitrate_kbps > 0) {
+                comp[AVVideoAverageBitRateKey] = @(uint64_t(params->bitrate_kbps) * 1000ULL);
+            } else {
+                double qNorm = std::clamp(double(params->quality) / 100.0, 0.05, 1.0);
+                comp[AVVideoQualityKey] = @(qNorm);
+            }
+            if (params->keyframe_interval > 0) {
+                comp[AVVideoMaxKeyFrameIntervalKey] = @(params->keyframe_interval);
+            }
+            // Support 10-bit 4:2:2 when hardware supports it (M4+), with safe Main10 4:2:0 fallback on M1/M2/M3
+            bool tried422 = false;
+            if (params->chroma_422 != 0) {
+                comp[AVVideoProfileLevelKey] = @"HEVC_Main42210_AutoLevel";
+                writerSettings[AVVideoCompressionPropertiesKey] = comp;
+                if ([writer canApplyOutputSettings:writerSettings forMediaType:AVMediaTypeVideo]) {
+                    outPixFmt = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
+                    chromaSubY = 1;
+                    tried422 = true;
+                }
+            }
+            if (!tried422) {
+                comp[AVVideoProfileLevelKey] = (id)kVTProfileLevel_HEVC_Main10_AutoLevel;
+                writerSettings[AVVideoCompressionPropertiesKey] = comp;
+                outPixFmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+                chromaSubY = 2;
+            }
         } else if (params->codec == 1) {
             writerSettings[AVVideoCodecKey] = AVVideoCodecTypeAppleProRes422LT;
             outPixFmt = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
             chromaSubY = 1;
-        } else {
+        } else if (params->codec == 2) {
             writerSettings[AVVideoCodecKey] = AVVideoCodecTypeAppleProRes422HQ;
             outPixFmt = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
             chromaSubY = 1;
+        } else if (params->codec == 3) {
+            writerSettings[AVVideoCodecKey] = AVVideoCodecTypeAppleProRes422;
+            outPixFmt = kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange;
+            chromaSubY = 1;
+        } else {
+            // H.264 8-bit High Profile hardware encoder
+            writerSettings[AVVideoCodecKey] = AVVideoCodecTypeH264;
+            NSMutableDictionary* comp = [NSMutableDictionary dictionary];
+            comp[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel;
+            comp[AVVideoExpectedSourceFrameRateKey] = @(targetFps);
+            comp[AVVideoAllowFrameReorderingKey] = @YES;
+            if (params->bitrate_kbps > 0) {
+                comp[AVVideoAverageBitRateKey] = @(uint64_t(params->bitrate_kbps) * 1000ULL);
+            } else {
+                // H.264 VideoToolbox favors explicit target bitrate derived from resolution + quality
+                double baseKbps = double(outW) * double(outH) * targetFps * 0.00016;
+                double qScale = std::pow(1.03, double(params->quality) - 68.0);
+                uint64_t estBps = std::max<uint64_t>(2000000ULL, uint64_t(baseKbps * qScale * 1000.0));
+                comp[AVVideoAverageBitRateKey] = @(estBps);
+            }
+            if (params->keyframe_interval > 0) {
+                comp[AVVideoMaxKeyFrameIntervalKey] = @(params->keyframe_interval);
+            }
+            writerSettings[AVVideoCompressionPropertiesKey] = comp;
+            outPixFmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            chromaSubY = 2;
+            bitDepth8 = 1;
         }
 
         AVAssetWriterInput* videoIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:writerSettings];
         videoIn.expectsMediaDataInRealTime = NO;
         NSDictionary* pbAttrs = @{
             (id)kCVPixelBufferPixelFormatTypeKey: @(outPixFmt),
-            (id)kCVPixelBufferWidthKey: @(params->target_width),
-            (id)kCVPixelBufferHeightKey: @(params->target_height),
+            (id)kCVPixelBufferWidthKey: @(outW),
+            (id)kCVPixelBufferHeightKey: @(outH),
             (id)kCVPixelBufferMetalCompatibilityKey: @YES,
             (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
         };
@@ -1153,8 +1529,18 @@ extern "C" int32_t cine_native_enhance(
 
         AVAssetWriterInput* audioIn = nil;
         if (audioTrack) {
-            CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)audioTrack.formatDescriptions.firstObject;
-            audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:nil sourceFormatHint:fmt];
+            if (reencodeAudioAac) {
+                NSDictionary* aacSettings = @{
+                    AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: @48000,
+                    AVNumberOfChannelsKey: @2,
+                    AVEncoderBitRateKey: @320000,
+                };
+                audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:aacSettings];
+            } else {
+                CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)audioTrack.formatDescriptions.firstObject;
+                audioIn = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeAudio outputSettings:nil sourceFormatHint:fmt];
+            }
             audioIn.expectsMediaDataInRealTime = NO;
             [writer addInput:audioIn];
         }
@@ -1244,6 +1630,7 @@ extern "C" int32_t cine_native_enhance(
                     curBatch.pts.push_back(pts);
                     curBatch.ema_hi.push_back(emaHi);
                     curBatch.frame_idx.push_back(globalOutIdx++);
+                    curBatch.is_cut.push_back(cut ? 1 : 0);
                     curBatch.count++;
                     if (curBatch.count >= batchSize) flushBatch();
                 };
@@ -1360,6 +1747,8 @@ extern "C" int32_t cine_native_enhance(
         auto lastReport = std::chrono::steady_clock::now();
         id<MTLBuffer> fallbackPostBuf = nil;
         id<MTLBuffer> illumBuf = nil;
+        std::vector<float> prevGmEma;
+        uint32_t prevGmW = 0, prevGmH = 0;
 
         while (!hasError.load() && !g_cancel_requested.load()) {
             WorkBatch batch;
@@ -1405,24 +1794,18 @@ extern "C" int32_t cine_native_enhance(
                     std::memcpy(fallbackPostBuf.contents, rawPtr, totalBytes);
                     postSrcBuf = fallbackPostBuf;
                 }
-            } else {
-                double ratio = std::max(double(params->target_height) / double(std::max(1u, srcH)), 1.0);
+            } else if (enableVsr) {
+                double ratio = std::max(double(outH) / double(std::max(1u, srcH)), 1.0);
                 fastDetail = float(std::min(0.55, 0.22 * std::log2(ratio + 1.0)));
             }
 
-            uint32_t illumW = std::max(16u, vsrW / 8u);
-            uint32_t illumH = std::max(16u, vsrH / 8u);
-            size_t illumBytes = size_t(illumW) * size_t(illumH) * sizeof(float);
-            if (!illumBuf || illumBuf.length < illumBytes) {
-                illumBuf = [device newBufferWithLength:illumBytes options:MTLResourceStorageModeShared];
-            }
-
             size_t vsrFrameElems = size_t(vsrW) * size_t(vsrH) * 3;
-            uint32_t uvW = params->target_width / 2;
-            uint32_t uvH = params->target_height / chromaSubY;
+            uint32_t uvW = outW / 2;
+            uint32_t uvH = outH / chromaSubY;
             MTLSize tg = MTLSizeMake(16, 16, 1);
-            MTLSize illumGrid = MTLSizeMake((illumW + 15) / 16, (illumH + 15) / 16, 1);
             MTLSize postGrid = MTLSizeMake((uvW + 15) / 16, (uvH + 15) / 16, 1);
+            MTLPixelFormat yFmt = (bitDepth8 != 0) ? MTLPixelFormatR8Unorm : MTLPixelFormatR16Unorm;
+            MTLPixelFormat uvFmt = (bitDepth8 != 0) ? MTLPixelFormatRG8Unorm : MTLPixelFormatRG16Unorm;
 
             for (uint32_t b = 0; b < batch.count; ++b) {
                 if (g_cancel_requested.load() || hasError.load()) break;
@@ -1430,6 +1813,47 @@ extern "C" int32_t cine_native_enhance(
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
                 if (hasError.load() || g_cancel_requested.load()) break;
+
+                uint32_t offsetElems = uint32_t(size_t(b) * vsrFrameElems);
+                uint32_t illumW = std::max(16u, vsrW / 8u);
+                uint32_t illumH = std::max(16u, vsrH / 8u);
+                int32_t frameUseAiGm = 0;
+
+                if (useGmnet && enableColor) {
+                    const __fp16* framePtr = static_cast<const __fp16*>(postSrcBuf.contents) + offsetElems;
+                    std::vector<float> gmData;
+                    g_gmnet.infer_frame(framePtr, vsrW, vsrH, params->itm_mode, gmData, illumW, illumH);
+
+                    // Temporal EMA smoothing on Gain Map eliminates video flicker (auto-resets on scene cut!)
+                    bool isCut = (b < batch.is_cut.size()) && (batch.is_cut[b] != 0);
+                    if (!isCut && prevGmW == illumW && prevGmH == illumH && prevGmEma.size() == gmData.size()) {
+                        for (size_t i = 0; i < gmData.size(); ++i) {
+                            float sm = 0.68f * prevGmEma[i] + 0.32f * gmData[i];
+                            prevGmEma[i] = sm;
+                            gmData[i] = sm;
+                        }
+                    } else {
+                        prevGmEma = gmData;
+                        prevGmW = illumW;
+                        prevGmH = illumH;
+                    }
+
+                    size_t gmBytes = gmData.size() * sizeof(float);
+                    if (!illumBuf || illumBuf.length < gmBytes) {
+                        illumBuf = [device newBufferWithLength:gmBytes options:MTLResourceStorageModeShared];
+                    }
+                    std::memcpy(illumBuf.contents, gmData.data(), gmBytes);
+                    frameUseAiGm = 1;
+
+                    double curMb = double(mx::get_active_memory()) / (1024.0 * 1024.0);
+                    double pkMb = double(mx::get_peak_memory()) / (1024.0 * 1024.0);
+                    peakMlxMb = std::max(peakMlxMb, std::max(curMb, pkMb));
+                } else {
+                    size_t illumBytes = size_t(illumW) * size_t(illumH) * sizeof(float);
+                    if (!illumBuf || illumBuf.length < illumBytes) {
+                        illumBuf = [device newBufferWithLength:illumBytes options:MTLResourceStorageModeShared];
+                    }
+                }
 
                 CVPixelBufferRef outPb = nullptr;
                 if (CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool, &outPb) != kCVReturnSuccess || !outPb) {
@@ -1439,10 +1863,10 @@ extern "C" int32_t cine_native_enhance(
                 CVMetalTextureRef cvYTex = nullptr, cvUvTex = nullptr;
                 CVReturn rY = CVMetalTextureCacheCreateTextureFromImage(
                     kCFAllocatorDefault, texCache, outPb, nullptr,
-                    MTLPixelFormatR16Unorm, params->target_width, params->target_height, 0, &cvYTex);
+                    yFmt, outW, outH, 0, &cvYTex);
                 CVReturn rUV = CVMetalTextureCacheCreateTextureFromImage(
                     kCFAllocatorDefault, texCache, outPb, nullptr,
-                    MTLPixelFormatRG16Unorm, uvW, uvH, 1, &cvUvTex);
+                    uvFmt, uvW, uvH, 1, &cvUvTex);
                 if (rY != kCVReturnSuccess || rUV != kCVReturnSuccess || !cvYTex || !cvUvTex) {
                     if (cvYTex) CFRelease(cvYTex);
                     if (cvUvTex) CFRelease(cvUvTex);
@@ -1453,32 +1877,36 @@ extern "C" int32_t cine_native_enhance(
                 id<MTLTexture> yTex = CVMetalTextureGetTexture(cvYTex);
                 id<MTLTexture> uvTex = CVMetalTextureGetTexture(cvUvTex);
 
-                uint32_t offsetElems = uint32_t(size_t(b) * vsrFrameElems);
-                IllumParams ip{vsrW, vsrH, illumW, illumH, offsetElems};
-
                 FusedPostParams fp{};
                 fp.src_w = vsrW; fp.src_h = vsrH;
-                fp.dst_w = params->target_width; fp.dst_h = params->target_height;
+                fp.dst_w = outW; fp.dst_h = outH;
                 fp.illum_w = illumW; fp.illum_h = illumH;
                 fp.batch_offset_elems = offsetElems;
-                fp.color_space = params->color_space;
-                fp.itm_strength = params->itm_strength;
+                fp.color_space = effColorSpace;
+                fp.itm_strength = effItmStrength;
                 fp.ema_hi = batch.ema_hi[b];
-                fp.grain = params->grain;
+                fp.grain = effGrain;
                 fp.fast_detail = fastDetail;
                 fp.frame_seed = batch.frame_idx[b];
                 fp.chroma_sub_y = chromaSubY;
                 fp.view_mode = 0;
+                fp.use_ai_gainmap = frameUseAiGm;
+                fp.ai_log2_peak = log2Peak;
+                fp.bit_depth_8 = bitDepth8;
 
-                // 2-Pass Fused GPU Command Buffer: Pass 1 Spatial Illumination Map -> Pass 2 HDR/Log/P010!
+                // GPU Command Buffer: (Optional Metal Illum Pass) -> Fused Resize + AI/Metal HDR/Log + P010/P210/NV12
                 id<MTLCommandBuffer> pcb = [cmdQueue commandBuffer];
                 {
                     id<MTLComputeCommandEncoder> penc = [pcb computeCommandEncoder];
-                    [penc setComputePipelineState:g_metal.psoIllum];
-                    [penc setBuffer:postSrcBuf offset:0 atIndex:0];
-                    [penc setBuffer:illumBuf offset:0 atIndex:1];
-                    [penc setBytes:&ip length:sizeof(ip) atIndex:2];
-                    [penc dispatchThreadgroups:illumGrid threadsPerThreadgroup:tg];
+                    if (frameUseAiGm == 0 && enableColor && effItmStrength > 1e-4f) {
+                        IllumParams ip{vsrW, vsrH, illumW, illumH, offsetElems};
+                        MTLSize illumGrid = MTLSizeMake((illumW + 15) / 16, (illumH + 15) / 16, 1);
+                        [penc setComputePipelineState:g_metal.psoIllum];
+                        [penc setBuffer:postSrcBuf offset:0 atIndex:0];
+                        [penc setBuffer:illumBuf offset:0 atIndex:1];
+                        [penc setBytes:&ip length:sizeof(ip) atIndex:2];
+                        [penc dispatchThreadgroups:illumGrid threadsPerThreadgroup:tg];
+                    }
 
                     [penc setComputePipelineState:g_metal.psoFusedExport];
                     [penc setBuffer:postSrcBuf offset:0 atIndex:0];

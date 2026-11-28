@@ -11,33 +11,39 @@
   <!-- ==================== MACOS TRANSLUCENT TITLEBAR ==================== -->
   <header class="glass-bar titlebar" data-tauri-drag-region>
     <div class="tb-left" data-tauri-drag-region>
-      <button id="btnMonitorPill" class="pressable res-pill" title="查看实时 CPU、统一内存与 MLX 显存占用（M）">
+      <button id="btnMonitorPill" class="pressable res-pill" title="打开实时处理器、统一内存与显存占用面板（快捷键 M）">
         <span id="resDot" class="res-dot"></span>
-        <span id="resPillText" class="t-mono">CPU --% · 内存 --G</span>
+        <span id="resPillText" class="t-num">CPU --% · 内存 --G</span>
       </button>
     </div>
 
     <div class="tb-center" data-tauri-drag-region>
       <div id="fileHeader" class="hidden" style="display:flex;align-items:center;gap:6px;max-width:320px;">
         <span id="fileNameLabel" class="t-title" style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">IMG_0482.MOV</span>
-        <button id="btnCloseFile" class="pressable btn-ghost" style="width:22px;height:22px;padding:0;justify-content:center;border-radius:999px;" aria-label="关闭当前视频" title="关闭当前视频">✕</button>
+        <button id="btnCloseFile" class="pressable btn-ghost" style="width:22px;height:22px;padding:0;justify-content:center;border-radius:999px;" aria-label="关闭当前视频" title="关闭当前素材并返回首页">✕</button>
       </div>
     </div>
 
     <div class="tb-right" data-tauri-drag-region>
-      <button id="btnZoom" class="hidden pressable btn-ghost t-mono" title="切换 200% 细节视图（Z）">100%</button>
+      <button id="btnZoom" class="hidden pressable btn-ghost t-mono" title="放大到 200% 细看高光过渡与画面锐度（快捷键 Z）">100%</button>
 
-      <button id="btnScope" class="hidden pressable btn-ghost" style="width:28px;padding:0;justify-content:center;" aria-label="显示亮度波形" title="显示亮度波形（W）">
+      <button id="btnScope" class="hidden pressable btn-ghost" style="width:28px;padding:0;justify-content:center;" aria-label="显示亮度波形" title="叠放亮度示波器，检查高光有没有被切平（快捷键 W）">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
       </button>
 
-      <button id="btnModelsTop" class="pressable btn-ghost" title="下载或管理超分与补帧模型">
+      <button id="btnModelsTop" class="pressable btn-ghost" title="下载、切换或清理本地 AI 模型权重">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         <span>模型管理</span>
         <span id="dlBadgeCount" class="badge-dot hidden">0</span>
       </button>
 
-      <button id="btnTopOpen" class="hidden pressable btn-subtle">打开视频</button>
+      <button id="btnAboutTop" class="pressable btn-ghost" title="查看版本、检查更新与开源仓库">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+        <span>关于</span>
+        <span id="aboutUpdateDot" class="update-ping-dot hidden" title="发现新版本"></span>
+      </button>
+
+      <button id="btnTopOpen" class="hidden pressable btn-subtle">更换视频</button>
     </div>
   </header>
 
@@ -53,25 +59,27 @@
     </div>
   </div>
 
-  <!-- ==================== EMPTY STATE (First Launch) ==================== -->
+  <!-- ==================== EMPTY STATE (First Launch · UX Writer) ==================== -->
   <section id="emptyView" class="empty-view">
     <div class="empty-card">
-      <div class="empty-glyph">
-        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="2" y="4" width="20" height="16" rx="3"></rect>
-          <path d="M12 4v16"></path>
-        </svg>
-      </div>
-      <h1 class="empty-title t-title">拖入视频开始增强</h1>
-      <p class="empty-desc">支持 MP4、MOV，Apple 芯片零拷贝离线渲染，支持紧凑 10-bit Log 输出</p>
+      <img src="icon.png" alt="Cine-Upscale" class="empty-app-icon" />
+      <h1 class="empty-title t-title">把普通视频转成可精调的 Log 素材</h1>
+      <p class="empty-desc">拖入 MP4 或 MOV，本地 AI 重建高光宽容度，直出 10-bit Apple Log、DWG 或真 HDR10</p>
 
       <div class="empty-actions">
-        <button id="btnEmptyOpen" class="pressable btn-primary" style="width:168px;">打开视频</button>
-        <div style="display:flex;align-items:center;gap:6px;">
-          <button id="btnEmptySample" class="pressable btn-ghost">使用示例视频</button>
-          <button id="btnEmptyModels" class="pressable btn-ghost">管理模型</button>
-        </div>
+        <button id="btnEmptyOpen" class="pressable btn-primary" style="width:168px;">导入视频</button>
       </div>
+    </div>
+
+    <!-- Persistent Author & Repository Attribution Bar (Empty View) -->
+    <div class="persistent-credit empty-credit">
+      <span>Cine-Upscale v0.3.0</span>
+      <span class="credit-sep">·</span>
+      <button class="credit-link" data-open-url="https://github.com/tanzhijir-04" title="访问作者 GitHub 主页">作者 @tanzhijir-04</button>
+      <span class="credit-sep">·</span>
+      <button class="credit-link" data-open-url="https://github.com/tanzhijir-04/cine-mlx" title="访问 GitHub 开源仓库">开源仓库 cine-mlx</button>
+      <span class="credit-sep">·</span>
+      <button class="credit-link" data-open-about>关于</button>
     </div>
   </section>
 
@@ -83,12 +91,12 @@
       <div id="stageContainer" class="stage-container">
         <canvas id="stageCanvas"></canvas>
 
-        <span class="corner-tag corner-left glass-hud">原片 SDR</span>
+        <span class="corner-tag corner-left glass-hud">原片 Rec.709</span>
         <span id="aiPreviewBadge" class="corner-tag glass-hud t-mono" style="left:50%;transform:translateX(-50%);font-size:11px;display:inline-flex;align-items:center;gap:6px;pointer-events:auto;">
           <span id="aiPreviewDot" style="width:6px;height:6px;border-radius:999px;background:var(--success);"></span>
-          <span id="aiPreviewText">AI 真实预览就绪</span>
+          <span id="aiPreviewText">对比预览已就绪</span>
         </span>
-        <span id="afterCornerTag" class="corner-tag corner-right glass-hud">成片 · HDR10</span>
+        <span id="afterCornerTag" class="corner-tag corner-right glass-hud">成片 · Apple Log</span>
 
         <!-- Split Wipe Divider -->
         <div id="wipeLine" class="wipe-line"></div>
@@ -108,11 +116,11 @@
 
         <!-- Bottom-Center Log / Viewing LUT Toggle -->
         <div id="lutBarWrap" class="lut-bar-wrap">
-          <div class="glass-hud" style="border-radius:999px;padding:4px;">
-            <div id="segLut" class="seg-track seg-dark-track seg-cols-2" style="width:160px;" data-control="viewMode" data-value="lut">
+          <div class="glass-hud" style="border-radius:999px;padding:4px;" title="仅影响预览观感，不会改变导出的 Log 灰片">
+            <div id="segLut" class="seg-track seg-dark-track seg-cols-2" style="width:164px;" data-control="viewMode" data-value="lut">
               <div class="seg-thumb seg-dark-thumb"></div>
               <button class="seg-btn" style="color:#fff;" data-opt="raw">Log 灰片</button>
-              <button class="seg-btn" style="color:#fff;" data-opt="lut">还原预览</button>
+              <button class="seg-btn" style="color:#fff;" data-opt="lut">模拟还原</button>
             </div>
           </div>
         </div>
@@ -121,7 +129,7 @@
         <div id="exportToast" class="export-toast glass-hud">
           <span class="toast-check">✓</span>
           <span id="toastText" style="font-size:12px;color:#fff;white-space:nowrap;"></span>
-          <button id="btnRevealFinder" class="pressable" style="pointer-events:auto;padding:5px 10px;border-radius:7px;background:rgba(255,255,255,0.16);color:#fff;font-size:11.5px;font-weight:500;white-space:nowrap;">在访达中显示</button>
+          <button id="btnRevealFinder" class="pressable" style="pointer-events:auto;padding:5px 10px;border-radius:7px;background:rgba(255,255,255,0.16);color:#fff;font-size:11.5px;font-weight:500;white-space:nowrap;">在访达中查看</button>
         </div>
       </div>
 
@@ -143,128 +151,281 @@
       </div>
     </main>
 
-    <!-- RIGHT: 4-GROUP ULTRA-CLEAN INSPECTOR -->
+    <!-- RIGHT: MODULAR SWITCHES + DAVINCI-STYLE DELIVER INSPECTOR -->
     <aside class="inspector">
       <div class="inspector-scroll">
 
-        <!-- GROUP 1: 分辨率 + 模型选择 -->
-        <section class="sec-group">
-          <div class="sec-head">
-            <span class="sec-label">分辨率</span>
-            <span id="resReadout" class="sec-readout t-mono">3840 × 2160</span>
-          </div>
-
-          <div id="segResolution" class="seg-track seg-cols-4" data-control="resolution" data-value="1080p">
-            <div class="seg-thumb"></div>
-            <button class="seg-btn" data-opt="1080p">1080p</button>
-            <button class="seg-btn" data-opt="2k">2K</button>
-            <button class="seg-btn" data-opt="4k">4K</button>
-            <button class="seg-btn" data-opt="6k">6K</button>
-          </div>
-
-          <div class="model-trigger-row" style="padding-top:2px;">
-            <span class="sec-label" style="font-size:12px;">超分模型</span>
-            <button id="btnModelTrigger" class="pressable model-trigger" aria-haspopup="listbox" aria-expanded="false">
-              <span id="modelTriggerLabel" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Real-ESRGAN 通用超分</span>
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted-foreground);flex-shrink:0;"><polyline points="6 9 12 15 18 9"/></svg>
-            </button>
-            <div id="modelMenu" class="menu-panel closed glass-menu" role="listbox"></div>
-          </div>
-          <div id="selectedModelHint" class="model-hint">把偏糊的实拍画面变清晰，补回建筑轮廓与人像细节。</div>
-        </section>
-
-        <!-- GROUP 2: 帧率 (30 / 50 / 60 / 90 / 120 + 自定义) -->
-        <section class="sec-group">
-          <div class="sec-head">
-            <span class="sec-label">目标帧率</span>
-            <span id="fpsReadout" class="sec-readout t-mono">24 → 60 fps</span>
-          </div>
-
-          <div id="segFps" class="seg-track seg-cols-6" data-control="fpsPreset" data-value="60">
-            <div class="seg-thumb"></div>
-            <button class="seg-btn t-num" data-opt="30">30</button>
-            <button class="seg-btn t-num" data-opt="50">50</button>
-            <button class="seg-btn t-num" data-opt="60">60</button>
-            <button class="seg-btn t-num" data-opt="90">90</button>
-            <button class="seg-btn t-num" data-opt="120">120</button>
-            <button class="seg-btn" data-opt="custom">自定义</button>
-          </div>
-
-          <div id="customFpsCollapse" class="collapse-box collapsed">
-            <div class="collapse-inner">
-              <div class="custom-fps-row">
-                <span style="font-size:11.5px;color:var(--muted-foreground);">输入任意帧率</span>
-                <div class="fps-input-wrap">
-                  <input id="inputCustomFps" class="fps-input t-mono" type="number" min="1" max="240" step="1" value="48" aria-label="自定义帧率" />
-                  <span class="t-mono" style="font-size:11px;color:var(--muted-foreground);">fps</span>
-                </div>
+        <!-- MODULE 1: 709 转 Log 与 AI 神经逆色调映射 -->
+        <section id="cardColor" class="module-card">
+          <div class="module-head">
+            <div class="module-title-wrap">
+              <span class="module-dot" id="dotColor"></span>
+              <div>
+                <div class="module-title">转 Log / HDR</div>
+                <div id="colorSubStatus" class="module-sub t-mono">Apple Log · GMNet AI</div>
               </div>
             </div>
-          </div>
-        </section>
-
-        <!-- GROUP 3: 色彩与 SDR → HDR + 高光拓展 + 胶片颗粒 -->
-        <section class="sec-group">
-          <div class="sec-head">
-            <span class="sec-label">色彩与 HDR</span>
-            <span id="colorHint" class="t-mono" style="font-size:10.5px;color:var(--muted-foreground);">真 10-bit 1000 nit</span>
-          </div>
-          <div id="segColor" class="seg-track seg-cols-4" data-control="color" data-value="hdr10-pq">
-            <div class="seg-thumb"></div>
-            <button class="seg-btn" data-opt="hdr10-pq">HDR10</button>
-            <button class="seg-btn" data-opt="hdr-hlg">HLG</button>
-            <button class="seg-btn" data-opt="apple-log">Apple Log</button>
-            <button class="seg-btn" data-opt="davinci-wg">DWG</button>
+            <label class="apple-switch" title="开启或关闭 709 转 Log / HDR 色彩重塑">
+              <input type="checkbox" id="toggleColor" checked />
+              <span class="apple-switch-slider"></span>
+            </label>
           </div>
 
-          <div class="slider-block" style="padding-top:2px;">
-            <div class="sec-head">
-              <span>SDR → HDR 动态拓展</span>
-              <span id="valHighlight" class="t-mono" style="color:var(--muted-foreground);font-size:11px;">80%</span>
-            </div>
-            <div id="sliderHighlight" class="apple-slider" data-min="0" data-max="100" data-value="80">
-              <div class="apple-slider-track"><div class="apple-slider-fill"></div></div>
-              <div class="apple-slider-knob"></div>
-            </div>
-          </div>
+          <div id="collapseColor" class="collapse-box">
+            <div class="collapse-inner module-body">
+              <div class="sec-head">
+                <span class="sec-label">目标色彩空间</span>
+                <span id="colorHint" class="t-mono" style="font-size:10.5px;color:var(--muted-foreground);">10-bit Rec.2020 灰片</span>
+              </div>
+              <div id="segColor" class="seg-track seg-cols-4" data-control="color" data-value="apple-log">
+                <div class="seg-thumb"></div>
+                <button class="seg-btn" data-opt="apple-log">Apple Log</button>
+                <button class="seg-btn" data-opt="davinci-wg">DWG</button>
+                <button class="seg-btn" data-opt="hdr10-pq">HDR10</button>
+                <button class="seg-btn" data-opt="hdr-hlg">HLG</button>
+              </div>
 
-          <div class="slider-block">
-            <div class="sec-head">
-              <span>胶片颗粒</span>
-              <span id="valGrain" class="t-mono" style="color:var(--muted-foreground);font-size:11px;">8%</span>
-            </div>
-            <div id="sliderGrain" class="apple-slider" data-min="0" data-max="50" data-value="8">
-              <div class="apple-slider-track"><div class="apple-slider-fill"></div></div>
-              <div class="apple-slider-knob"></div>
-            </div>
-          </div>
-        </section>
+              <div class="sec-head" style="margin-top:2px;">
+                <span class="sec-label">高光重建引擎</span>
+                <span id="itmEngineHint" class="t-mono" style="font-size:10.5px;color:var(--primary);">ICLR 2025 · BF16</span>
+              </div>
+              <div id="segItmEngine" class="seg-track seg-cols-3" data-control="itmEngine" data-value="gmnet-fast">
+                <div class="seg-thumb"></div>
+                <button class="seg-btn" data-opt="gmnet-fast">AI 极速</button>
+                <button class="seg-btn" data-opt="gmnet-fine">AI 精修</button>
+                <button class="seg-btn" data-opt="metal">Metal 算法</button>
+              </div>
 
-        <!-- GROUP 4: 导出格式 + 画质 -->
-        <section class="sec-group">
-          <div class="sec-head">
-            <span class="sec-label">导出格式</span>
-            <span id="formatHint" class="t-mono" style="font-size:10.5px;color:var(--muted-foreground);">10-bit 紧凑体积</span>
-          </div>
-          <div id="segFormat" class="seg-track seg-cols-3" data-control="format" data-value="hevc">
-            <div class="seg-thumb"></div>
-            <button class="seg-btn" data-opt="hevc">HEVC 10bit</button>
-            <button class="seg-btn" data-opt="prores-lt">ProRes LT</button>
-            <button class="seg-btn" data-opt="prores">ProRes HQ</button>
-          </div>
-
-          <div id="qualityCollapse" class="collapse-box">
-            <div class="collapse-inner">
-              <div class="slider-block" style="padding-top:4px;">
-                <div class="sec-head">
-                  <span>编码画质</span>
-                  <span id="valQuality" class="t-mono" style="color:var(--muted-foreground);font-size:11px;">68</span>
+              <div id="collapseItmModel" class="collapse-box">
+                <div class="collapse-inner" style="padding-top:2px;">
+                  <div class="sec-head" style="margin-bottom:5px;">
+                    <span class="sec-label">GMNet 权重风格</span>
+                    <span id="itmModelHint" class="t-mono" style="font-size:10.5px;color:var(--muted-foreground);">峰值 1015 nit</span>
+                  </div>
+                  <div id="segItmModel" class="seg-track seg-cols-2" data-control="itmModel" data-value="gmnet-realworld">
+                    <div class="seg-thumb"></div>
+                    <button class="seg-btn" data-opt="gmnet-realworld">实拍 1015 nit</button>
+                    <button class="seg-btn" data-opt="gmnet-cinema">电影 800 nit</button>
+                  </div>
                 </div>
-                <div id="sliderQuality" class="apple-slider" data-min="40" data-max="92" data-value="68">
+              </div>
+
+              <div class="slider-block" style="padding-top:2px;">
+                <div class="sec-head">
+                  <span>高光宽容度拓展</span>
+                  <span id="valHighlight" class="t-mono" style="color:var(--muted-foreground);font-size:11px;">85%</span>
+                </div>
+                <div id="sliderHighlight" class="apple-slider" data-min="0" data-max="100" data-value="85">
                   <div class="apple-slider-track"><div class="apple-slider-fill"></div></div>
                   <div class="apple-slider-knob"></div>
                 </div>
               </div>
+
+              <div class="slider-block">
+                <div class="sec-head">
+                  <span>胶片颗粒（平滑 8-bit 色带）</span>
+                  <span id="valGrain" class="t-mono" style="color:var(--muted-foreground);font-size:11px;">6%</span>
+                </div>
+                <div id="sliderGrain" class="apple-slider" data-min="0" data-max="50" data-value="6">
+                  <div class="apple-slider-track"><div class="apple-slider-fill"></div></div>
+                  <div class="apple-slider-knob"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODULE 2: 画质超分 (VSR) -->
+        <section id="cardVsr" class="module-card">
+          <div class="module-head">
+            <div class="module-title-wrap">
+              <span class="module-dot" id="dotVsr"></span>
+              <div>
+                <div class="module-title">画质超分</div>
+                <div id="resReadout" class="module-sub t-mono">1920 × 1080</div>
+              </div>
+            </div>
+            <label class="apple-switch" title="开启或关闭 AI 超分放大（关闭则保持原分辨率）">
+              <input type="checkbox" id="toggleVsr" checked />
+              <span class="apple-switch-slider"></span>
+            </label>
+          </div>
+
+          <div id="collapseVsr" class="collapse-box">
+            <div class="collapse-inner module-body">
+              <div id="segResolution" class="seg-track seg-cols-4" data-control="resolution" data-value="1080p">
+                <div class="seg-thumb"></div>
+                <button class="seg-btn" data-opt="1080p">1080p</button>
+                <button class="seg-btn" data-opt="2k">2K</button>
+                <button class="seg-btn" data-opt="4k">4K</button>
+                <button class="seg-btn" data-opt="6k">6K</button>
+              </div>
+
+              <div class="model-trigger-row" style="padding-top:2px;">
+                <span class="sec-label" style="font-size:11.5px;">超分模型</span>
+                <button id="btnModelTrigger" class="pressable model-trigger" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="modelTriggerLabel" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Real-ESRGAN 通用超分</span>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted-foreground);flex-shrink:0;"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+              </div>
+              <div id="selectedModelHint" class="model-hint">把偏糊的实拍画面变清晰，补回建筑轮廓与人像细节。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODULE 3: 流畅补帧 (VFI) -->
+        <section id="cardVfi" class="module-card is-off">
+          <div class="module-head">
+            <div class="module-title-wrap">
+              <span class="module-dot" id="dotVfi"></span>
+              <div>
+                <div class="module-title">流畅补帧</div>
+                <div id="fpsReadout" class="module-sub t-mono">保持原片帧率</div>
+              </div>
+            </div>
+            <label class="apple-switch" title="开启或关闭 4 层金字塔光流补帧（关闭则保持原帧率）">
+              <input type="checkbox" id="toggleVfi" />
+              <span class="apple-switch-slider"></span>
+            </label>
+          </div>
+
+          <div id="collapseVfi" class="collapse-box collapsed">
+            <div class="collapse-inner module-body">
+              <div id="segFps" class="seg-track seg-cols-6" data-control="fpsPreset" data-value="60">
+                <div class="seg-thumb"></div>
+                <button class="seg-btn t-num" data-opt="30">30</button>
+                <button class="seg-btn t-num" data-opt="50">50</button>
+                <button class="seg-btn t-num" data-opt="60">60</button>
+                <button class="seg-btn t-num" data-opt="90">90</button>
+                <button class="seg-btn t-num" data-opt="120">120</button>
+                <button class="seg-btn" data-opt="custom">自定义</button>
+              </div>
+
+              <div id="customFpsCollapse" class="collapse-box collapsed">
+                <div class="collapse-inner">
+                  <div class="custom-fps-row">
+                    <span style="font-size:11.5px;color:var(--muted-foreground);">输入任意帧率</span>
+                    <div class="fps-input-wrap">
+                      <input id="inputCustomFps" class="fps-input t-mono" type="number" min="1" max="240" step="1" value="48" aria-label="自定义帧率" />
+                      <span class="t-mono" style="font-size:11px;color:var(--muted-foreground);">fps</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="model-trigger-row" style="padding-top:2px;">
+                <span class="sec-label" style="font-size:11.5px;">补帧模型</span>
+                <button id="btnVfiModelTrigger" class="pressable model-trigger" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="vfiModelTriggerLabel" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">原生 4 层双向光流补帧</span>
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted-foreground);flex-shrink:0;"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+              </div>
+              <div id="selectedVfiModelHint" class="model-hint">通过 4 层图像金字塔追踪高速运动，镜头切变自动跳过，减少重影。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MODULE 4: 交付与导出设置 (DaVinci Resolve Deliver Style) -->
+        <section class="module-card deliver-card">
+          <div class="module-head" style="margin-bottom:2px;">
+            <div class="module-title-wrap">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+              <div>
+                <div class="module-title">交付设置</div>
+                <div id="deliverPresetLabel" class="module-sub t-mono">预设 · 达芬奇精调</div>
+              </div>
+            </div>
+            <span id="formatHint" class="t-mono" style="font-size:10px;color:var(--muted-foreground);">10-bit HEVC</span>
+          </div>
+
+          <!-- One-Click Deliver Presets Bar -->
+          <div id="deliverPresets" class="preset-strip">
+            <button class="pressable preset-pill active" data-preset="davinci-master">达芬奇精调</button>
+            <button class="pressable preset-pill" data-preset="fcpx-prores">FCPX ProRes</button>
+            <button class="pressable preset-pill" data-preset="compact-log">紧凑 10-bit</button>
+            <button class="pressable preset-pill" data-preset="web-hdr10">HDR10 直出</button>
+            <button class="pressable preset-pill" data-preset="sdr-share">SDR 通用</button>
+          </div>
+
+          <div class="deliver-form">
+            <div class="deliver-row">
+              <span class="deliver-key">封装格式</span>
+              <select id="selContainer" class="deliver-select t-mono">
+                <option value="mov">QuickTime (.mov)</option>
+                <option value="mp4">MPEG-4 (.mp4)</option>
+              </select>
+            </div>
+
+            <div class="deliver-row">
+              <span class="deliver-key">视频编码</span>
+              <select id="selCodec" class="deliver-select t-mono">
+                <option value="hevc">H.265 / HEVC 10-bit</option>
+                <option value="prores-422">Apple ProRes 422</option>
+                <option value="prores-lt">Apple ProRes 422 LT</option>
+                <option value="prores">Apple ProRes 422 HQ</option>
+                <option value="h264">H.264 / AVC 8-bit</option>
+              </select>
+            </div>
+
+            <div id="rowChroma" class="deliver-row">
+              <span class="deliver-key">色度采样</span>
+              <select id="selChroma" class="deliver-select t-mono">
+                <option value="420">4:2:0（紧凑通用）</option>
+                <option value="422">4:2:2（优先 10-bit）</option>
+              </select>
+            </div>
+
+            <div id="qualityCollapse" class="collapse-box">
+              <div class="collapse-inner" style="display:flex;flex-direction:column;gap:8px;">
+                <div class="deliver-row">
+                  <span class="deliver-key">码率控制</span>
+                  <div id="segRateMode" class="seg-track seg-cols-2" style="width:176px;" data-control="rateMode" data-value="bitrate">
+                    <div class="seg-thumb"></div>
+                    <button class="seg-btn" data-opt="auto">智能画质</button>
+                    <button class="seg-btn" data-opt="bitrate">限制码率</button>
+                  </div>
+                </div>
+
+                <div id="rateAutoBox" class="slider-block hidden">
+                  <div class="sec-head">
+                    <span class="deliver-key">质量档位</span>
+                    <span id="valQuality" class="t-mono" style="color:var(--foreground);font-size:11px;">72</span>
+                  </div>
+                  <div id="sliderQuality" class="apple-slider" data-min="40" data-max="95" data-value="72">
+                    <div class="apple-slider-track"><div class="apple-slider-fill"></div></div>
+                    <div class="apple-slider-knob"></div>
+                  </div>
+                </div>
+
+                <div id="rateBitrateBox" class="slider-block">
+                  <div class="sec-head">
+                    <span class="deliver-key">目标码率限制</span>
+                    <span id="valBitrate" class="t-mono" style="color:var(--foreground);font-size:11px;">45 Mbps</span>
+                  </div>
+                  <div id="sliderBitrate" class="apple-slider" data-min="8" data-max="150" data-value="45">
+                    <div class="apple-slider-track"><div class="apple-slider-fill"></div></div>
+                    <div class="apple-slider-knob"></div>
+                  </div>
+                </div>
+
+                <div class="deliver-row">
+                  <span class="deliver-key">关键帧间隔</span>
+                  <select id="selKeyframe" class="deliver-select t-mono">
+                    <option value="0">自动</option>
+                    <option value="1" selected>每 1 秒（达芬奇剪辑友好）</option>
+                    <option value="0.5">每 0.5 秒（高频拖动）</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="deliver-row">
+              <span class="deliver-key">音频导出</span>
+              <select id="selAudio" class="deliver-select">
+                <option value="passthrough">保留原轨无损直通</option>
+                <option value="aac">重编码 AAC (320 kbps)</option>
+                <option value="none">静音（不含音轨）</option>
+              </select>
             </div>
           </div>
         </section>
@@ -274,19 +435,28 @@
       <!-- PINNED ACTION FOOTER -->
       <div class="inspector-footer">
         <div id="idleFooter" class="footer-stack">
-          <div id="exportSummary" class="summary-line t-mono">约 1.0 MB · 原生零拷贝</div>
-          <button id="btnExport" class="pressable btn-primary" style="width:100%;">导出视频</button>
+          <div id="exportSummary" class="summary-line t-mono">预计约 1.0 MB · 准备就绪</div>
+          <button id="btnExport" class="pressable btn-primary" style="width:100%;">导出成片</button>
         </div>
 
         <div id="activeFooter" class="hidden footer-stack">
-          <div id="exportStatusText" class="summary-line t-mono" style="color:var(--foreground);">正在准备零拷贝管线…</div>
+          <div id="exportStatusText" class="summary-line t-mono" style="color:var(--foreground);">正在准备渲染管线…</div>
           <div class="progress-rail">
             <div id="exportBar" class="progress-fill" style="width:0%;"></div>
           </div>
           <div class="btn-row-2">
             <button id="btnPause" class="pressable btn-subtle" style="height:32px;">暂停导出</button>
-            <button id="btnCancel" class="pressable btn-ghost" style="height:32px;justify-content:center;background:var(--surface-subtle);">取消导出</button>
+            <button id="btnCancel" class="pressable btn-ghost" style="height:32px;justify-content:center;background:var(--surface-subtle);">停止导出</button>
           </div>
+        </div>
+
+        <!-- Persistent Author & Repository Bar inside Workspace -->
+        <div class="persistent-credit workspace-credit">
+          <button class="credit-link" data-open-url="https://github.com/tanzhijir-04" title="访问作者 GitHub">作者 @tanzhijir-04</button>
+          <span class="credit-sep">·</span>
+          <button class="credit-link" data-open-url="https://github.com/tanzhijir-04/cine-mlx" title="打开 GitHub 开源仓库">开源仓库</button>
+          <span class="credit-sep">·</span>
+          <button class="credit-link" data-open-about>关于 v0.3.0</button>
         </div>
       </div>
     </aside>
@@ -316,6 +486,7 @@
       <div style="padding:10px 20px 0;display:flex;align-items:center;justify-content:space-between;gap:12px;">
         <div id="modelCatTabs" style="display:flex;gap:6px;">
           <button class="pressable btn-ghost active" data-cat="all">全部模型</button>
+          <button class="pressable btn-ghost" data-cat="itm">色彩与 HDR</button>
           <button class="pressable btn-ghost" data-cat="vsr">画质超分</button>
           <button class="pressable btn-ghost" data-cat="vfi">流畅补帧</button>
         </div>
@@ -388,6 +559,83 @@
     </div>
   </div>
 
+  <!-- ==================== ABOUT MODAL ==================== -->
+  <div id="aboutModal" class="modal-backdrop closed" role="dialog" aria-modal="true" aria-labelledby="aboutModalTitle">
+    <div class="modal-card glass-menu about-sheet">
+      <div class="sheet-header">
+        <div style="display:flex;align-items:center;gap:12px;">
+          <img src="icon.png" alt="Cine-Upscale" class="about-app-icon-img" />
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <h2 id="aboutModalTitle" class="t-title" style="margin:0;font-size:16px;font-weight:700;">Cine-Upscale</h2>
+              <span class="model-tag accent t-mono">v0.3.0 · arm64</span>
+            </div>
+            <p style="margin:3px 0 0;font-size:11.5px;color:var(--muted-foreground);">专为 Apple 芯片打造的离线 709 转 Log 与画质增强工具</p>
+          </div>
+        </div>
+        <button id="btnCloseAbout" class="pressable btn-ghost" style="width:28px;height:28px;padding:0;justify-content:center;border-radius:999px;" aria-label="关闭关于窗口">✕</button>
+      </div>
+
+      <div class="sheet-body" style="gap:12px;">
+        <!-- Author & Repo Card -->
+        <div class="about-card">
+          <div class="about-row">
+            <span class="about-k">作者</span>
+            <div class="about-v">
+              <span style="font-weight:600;color:var(--foreground);">@tanzhijir-04</span>
+              <button class="pressable btn-subtle" style="height:24px;font-size:11px;padding:0 8px;" data-open-url="https://github.com/tanzhijir-04">GitHub 主页</button>
+            </div>
+          </div>
+          <div class="about-row">
+            <span class="about-k">开源仓库</span>
+            <div class="about-v">
+              <span class="t-mono" style="font-size:11.5px;color:var(--foreground);">github.com/tanzhijir-04/cine-mlx</span>
+              <div style="display:flex;gap:6px;">
+                <button id="btnCopyRepo" class="pressable btn-ghost" style="height:24px;font-size:11px;padding:0 8px;background:var(--surface-subtle);">复制</button>
+                <button class="pressable btn-primary" style="height:24px;font-size:11px;padding:0 10px;border-radius:7px;" data-open-url="https://github.com/tanzhijir-04/cine-mlx">打开仓库</button>
+              </div>
+            </div>
+          </div>
+          <div class="about-row">
+            <span class="about-k">版本更新</span>
+            <div class="about-v">
+              <span id="aboutUpdateStatus" style="font-size:11.5px;color:var(--muted-foreground);">当前 v0.3.0</span>
+              <button id="btnCheckUpdate" class="pressable btn-subtle" style="height:24px;font-size:11px;padding:0 9px;">检查更新</button>
+            </div>
+          </div>
+          <div class="about-row">
+            <span class="about-k">运行环境</span>
+            <span id="aboutEnvText" class="t-mono" style="font-size:11.5px;color:var(--muted-foreground);">Apple Silicon · MLX C++ · Metal Zero-Copy</span>
+          </div>
+        </div>
+
+        <!-- Core Architecture & Open-Source Credits -->
+        <div class="about-card">
+          <div style="font-size:11.5px;font-weight:600;color:var(--foreground);margin-bottom:4px;">核心引擎与开源致谢</div>
+          <div class="about-credit-list">
+            <div class="about-credit-item">
+              <span class="about-badge">AI 逆色调映射</span>
+              <span>GMNet (ICLR 2025 · qtlark/GMNet) 原生 BF16 MLX 推理，语义重建物理线性 HDR Gain Map → 官方 Apple Log / DWG / HDR10</span>
+            </div>
+            <div class="about-credit-item">
+              <span class="about-badge">AI 画面超分</span>
+              <span>Real-ESRGAN (SRVGGNetCompact &amp; RRDBNet · mlx-community) 零拷贝统一内存推理</span>
+            </div>
+            <div class="about-credit-item">
+              <span class="about-badge">底层零拷贝管线</span>
+              <span>macOS VideoToolbox (IOSurface) + Metal Compute 4 层金字塔光流补帧 + Apple MLX C++ + Rust / Tauri v2</span>
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--muted-foreground);padding:0 2px;">
+          <span>全程本地离线处理，关闭窗口立即释放显存与内存</span>
+          <span class="t-mono">© 2026 tanzhijir-04</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- ==================== DESTRUCTIVE CONFIRMATION DIALOG ==================== -->
   <div id="confirmModal" class="modal-backdrop closed" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
     <div class="modal-card glass-menu" style="width:100%;max-width:340px;padding:20px;display:flex;flex-direction:column;gap:16px;">
@@ -401,6 +649,58 @@
       </div>
     </div>
   </div>
+
+  <!-- ==================== SOFTWARE UPDATE MODAL (Hot In-Place Update) ==================== -->
+  <div id="updateModal" class="modal-backdrop closed" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+    <div class="modal-card glass-menu update-sheet">
+      <div class="sheet-header">
+        <div style="display:flex;align-items:center;gap:12px;">
+          <img src="icon.png" alt="Cine-Upscale" class="about-app-icon-img" />
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <h2 id="updateModalTitle" class="t-title" style="margin:0;font-size:15.5px;font-weight:700;">发现新版本</h2>
+              <span id="updateVersionBadge" class="model-tag accent t-mono">v0.3.1</span>
+            </div>
+            <p id="updateSubLine" style="margin:3px 0 0;font-size:11.5px;color:var(--muted-foreground);">当前版本 v0.3.0 · 支持自动下载并重启完成升级</p>
+          </div>
+        </div>
+        <button id="btnCloseUpdate" class="pressable btn-ghost" style="width:28px;height:28px;padding:0;justify-content:center;border-radius:999px;" aria-label="稍后再说">✕</button>
+      </div>
+
+      <div class="sheet-body" style="gap:12px;">
+        <div id="updateNotesBox" class="update-notes"></div>
+
+        <!-- Live Update Progress (hidden while idle) -->
+        <div id="updateProgressBox" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;">
+            <span id="updateProgressText" style="color:var(--foreground);">正在准备下载…</span>
+            <span id="updateProgressMeta" class="t-num" style="color:var(--muted-foreground);">0%</span>
+          </div>
+          <div class="progress-rail">
+            <div id="updateProgressBar" class="progress-fill" style="width:0%;"></div>
+          </div>
+        </div>
+
+        <!-- Idle Action Buttons -->
+        <div id="updateIdleActions" class="update-actions">
+          <button id="btnSkipVersion" class="pressable btn-ghost" style="font-size:11.5px;">跳过此版本</button>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button id="btnLaterUpdate" class="pressable btn-subtle" style="height:32px;padding:0 12px;">稍后再说</button>
+            <button id="btnStartUpdate" class="pressable btn-primary" style="height:32px;padding:0 14px;font-size:12px;border-radius:8px;">立即更新并重启</button>
+          </div>
+        </div>
+
+        <!-- Active Download Actions -->
+        <div id="updateBusyActions" class="hidden" style="display:flex;justify-content:flex-end;">
+          <button id="btnCancelUpdate" class="pressable btn-subtle" style="height:30px;padding:0 12px;">取消更新</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== FLOATING PORTAL MENUS (Never Clipped by Collapse) ==================== -->
+  <div id="modelMenu" class="menu-panel closed glass-menu" role="listbox"></div>
+  <div id="vfiModelMenu" class="menu-panel closed glass-menu" role="listbox"></div>
 
   <!-- ==================== DRAG & DROP OVERLAY ==================== -->
   <div id="dropOverlay" class="drop-overlay">

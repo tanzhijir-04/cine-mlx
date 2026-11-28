@@ -16,8 +16,13 @@ rm -rf "$APP" "$DIST"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources" "$DIST"
 
 cp "$ROOT/target/release/cine-upscale-desktop" "$APP/Contents/MacOS/Cine-Upscale"
+cp "$ROOT/apps/desktop/src-tauri/icons/icon.icns" "$APP/Contents/Resources/icon.icns"
 cp "$ROOT/apps/desktop/src-tauri/icons/icon.png" "$APP/Contents/Resources/icon.png"
 cp "$ROOT/native/shaders/cine_kernels.metal" "$APP/Contents/Resources/cine_kernels.metal"
+if [ -d "$ROOT/native/models" ]; then
+  mkdir -p "$APP/Contents/Resources/models"
+  cp -R "$ROOT/native/models/"* "$APP/Contents/Resources/models/"
+fi
 
 # Bundle MLX C++ runtime + Metal shader library for zero-dependency execution on Apple Silicon
 cp "$MLX_LIB/libmlx.dylib" "$APP/Contents/Frameworks/libmlx.dylib"
@@ -47,7 +52,7 @@ cat > "$APP/Contents/Info.plist" << EOF
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleExecutable</key><string>Cine-Upscale</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleIconFile</key><string>icon.png</string>
+  <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict>
