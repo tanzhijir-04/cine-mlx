@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 1200" width="900" height="1200">
+  <defs>
+    <style>
+      .f-sans { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif; }
+      .f-mono { font-family: ui-monospace, "SF Mono", Menlo, Monaco, monospace; }
+    </style>
+
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0d14"/>
+      <stop offset="50%" stop-color="#101624"/>
+      <stop offset="100%" stop-color="#090c12"/>
+    </linearGradient>
+
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1a2234"/>
+      <stop offset="100%" stop-color="#131926"/>
+    </linearGradient>
+
+    <linearGradient id="coreGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151d2e"/>
+      <stop offset="100%" stop-color="#0f1522"/>
+    </linearGradient>
+
+    <filter id="shadow" x="-8%" y="-8%" width="116%" height="120%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.4"/>
+    </filter>
+
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38a6ff"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#30d158"/>
+    </marker>
+    <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#ff9f0a"/>
+    </marker>
+    <marker id="arrPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#bf5af2"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="900" height="1200" fill="url(#bgGrad)"/>
+  <pattern id="dotGrid" width="26" height="26" patternUnits="userSpaceOnUse">
+    <circle cx="2" cy="2" r="1" fill="rgba(255,255,255,0.045)"/>
+  </pattern>
+  <rect x="0" y="0" width="900" height="1200" fill="url(#dotGrid)"/>
+
+  <!-- Header -->
+  <rect x="44" y="42" width="132" height="28" rx="14" fill="rgba(10,132,255,0.16)" stroke="rgba(10,132,255,0.45)"/>
+  <text x="110" y="61" text-anchor="middle" class="f-mono" font-size="13" font-weight="700" fill="#7bc4ff">CINE-MLX 架构</text>
+
+  <text x="44" y="114" class="f-sans" font-size="34" font-weight="700" fill="#f5f7fa" letter-spacing="-0.5">Apple Silicon 零拷贝视频管线</text>
+  <text x="44" y="146" class="f-sans" font-size="16" fill="#8f9cb5">告别 FFmpeg 管道拷贝 · Rust + Metal + MLX C++ 单进程直通</text>
+
+  <!-- Layer 1: Desktop Shell -->
+  <rect x="44" y="176" width="812" height="126" rx="18" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.1)"/>
+  <text x="66" y="204" class="f-mono" font-size="12.5" font-weight="600" fill="#7b8ba8">桌面交互与宿主服务 · RUST + TAURI V2</text>
+
+  <g transform="translate(66, 218)" filter="url(#shadow)">
+    <rect width="244" height="68" rx="12" fill="url(#cardGrad)" stroke="rgba(56,166,255,0.35)"/>
+    <text x="16" y="29" class="f-sans" font-size="15.5" font-weight="600" fill="#f2f5fa">独立模块与交付面板</text>
+    <text x="16" y="52" class="f-sans" font-size="12.5" fill="#9aa7c0">达芬奇预设 · 分屏/波形 · 热更新</text>
+  </g>
+  <g transform="translate(328, 218)" filter="url(#shadow)">
+    <rect width="244" height="68" rx="12" fill="url(#cardGrad)" stroke="rgba(48,209,88,0.35)"/>
+    <text x="16" y="29" class="f-sans" font-size="15.5" font-weight="600" fill="#f2f5fa">多线程模型管理</text>
+    <text x="16" y="52" class="f-sans" font-size="12.5" fill="#9aa7c0">4~12 线程并发分片下载权重</text>
+  </g>
+  <g transform="translate(590, 218)" filter="url(#shadow)">
+    <rect width="244" height="68" rx="12" fill="url(#cardGrad)" stroke="rgba(255,159,10,0.35)"/>
+    <text x="16" y="29" class="f-sans" font-size="15.5" font-weight="600" fill="#f2f5fa">性能资源管理器</text>
+    <text x="16" y="52" class="f-sans" font-size="12.5" fill="#9aa7c0">CPU/显存监控 · 关闭即释放</text>
+  </g>
+
+  <!-- Connector 1 -->
+  <line x1="450" y1="302" x2="450" y2="346" stroke="#38a6ff" stroke-width="2.5" marker-end="url(#arrBlue)"/>
+  <rect x="275" y="311" width="350" height="24" rx="12" fill="#0f1728" stroke="rgba(56,166,255,0.45)"/>
+  <text x="450" y="327" text-anchor="middle" class="f-mono" font-size="12" fill="#8cc8ff">C ABI FFI 直调 · 统一内存零跨进程拷贝</text>
+
+  <!-- Layer 2: Unified Memory Pipeline Container -->
+  <rect x="44" y="354" width="812" height="668" rx="20" fill="url(#coreGrad)" stroke="rgba(56,166,255,0.28)"/>
+  <text x="66" y="384" class="f-mono" font-size="12.5" font-weight="700" fill="#7cb8ff">APPLE SILICON 统一内存核心管线 (OBJECTIVE-C++20 + METAL + MLX C++)</text>
+
+  <!-- Step 01: Hardware Decode -->
+  <g transform="translate(68, 404)" filter="url(#shadow)">
+    <rect width="764" height="106" rx="15" fill="url(#cardGrad)" stroke="rgba(48,209,88,0.42)"/>
+    <rect x="18" y="18" width="38" height="26" rx="8" fill="rgba(48,209,88,0.18)"/>
+    <text x="37" y="36" text-anchor="middle" class="f-mono" font-size="14" font-weight="700" fill="#30d158">01</text>
+    <text x="68" y="37" class="f-sans" font-size="19" font-weight="700" fill="#ffffff">VideoToolbox 硬件解码抽帧</text>
+    <rect x="598" y="18" width="146" height="26" rx="13" fill="rgba(48,209,88,0.14)"/>
+    <text x="671" y="35" text-anchor="middle" class="f-mono" font-size="12" font-weight="600" fill="#8df0a5">8-bit Rec.709 → FP16</text>
+    <text x="68" y="67" class="f-sans" font-size="14.5" fill="#c6d0e3">AVAssetReader 硬解输出 IOSurface，经 CVMetalTextureCache 零拷贝映射为 Metal 纹理</text>
+    <text x="68" y="90" class="f-mono" font-size="12.5" fill="#7c8ba6">Metal Kernel #1 · bgra_tex_to_fp16_rgb · 原片压缩音轨独立线程无损直通</text>
+  </g>
+
+  <line x1="450" y1="510" x2="450" y2="540" stroke="#30d158" stroke-width="2.5" marker-end="url(#arrGreen)"/>
+
+  <!-- Step 02: 4-Level Pyramid VFI -->
+  <g transform="translate(68, 546)" filter="url(#shadow)">
+    <rect width="764" height="106" rx="15" fill="url(#cardGrad)" stroke="rgba(10,132,255,0.42)"/>
+    <rect x="18" y="18" width="38" height="26" rx="8" fill="rgba(10,132,255,0.2)"/>
+    <text x="37" y="36" text-anchor="middle" class="f-mono" font-size="14" font-weight="700" fill="#38a6ff">02</text>
+    <text x="68" y="37" class="f-sans" font-size="19" font-weight="700" fill="#ffffff">4 级金字塔双向光流补帧 (VFI)</text>
+    <rect x="580" y="18" width="164" height="26" rx="13" fill="rgba(10,132,255,0.16)"/>
+    <text x="662" y="35" text-anchor="middle" class="f-mono" font-size="12" font-weight="600" fill="#8cc8ff">30/60/90/120 &amp; 自定义</text>
+    <text x="68" y="67" class="f-sans" font-size="14.5" fill="#c6d0e3">1/8 → 1/1 多尺度追踪 ±64px 大位移，前后向一致性遮挡融合 + 自动跳过硬切转场</text>
+    <text x="68" y="90" class="f-mono" font-size="12.5" fill="#7c8ba6">Metal Kernel #2 · 任意时间步插帧 · 环形微批队列 Batch 1~4</text>
+  </g>
+
+  <line x1="450" y1="652" x2="450" y2="682" stroke="#38a6ff" stroke-width="2.5" marker-end="url(#arrBlue)"/>
+
+  <!-- Step 03: MLX C++ Neural VSR -->
+  <g transform="translate(68, 688)" filter="url(#shadow)">
+    <rect width="764" height="114" rx="15" fill="url(#cardGrad)" stroke="rgba(10,132,255,0.52)"/>
+    <rect x="18" y="18" width="38" height="26" rx="8" fill="rgba(10,132,255,0.22)"/>
+    <text x="37" y="36" text-anchor="middle" class="f-mono" font-size="14" font-weight="700" fill="#38a6ff">03</text>
+    <text x="68" y="37" class="f-sans" font-size="19" font-weight="700" fill="#ffffff">MLX C++ 原生神经网络超分 (VSR)</text>
+    <rect x="606" y="18" width="138" height="26" rx="13" fill="rgba(10,132,255,0.16)"/>
+    <text x="675" y="35" text-anchor="middle" class="f-mono" font-size="12" font-weight="600" fill="#8cc8ff">1080p / 2K / 4K / 6K</text>
+    <text x="68" y="67" class="f-sans" font-size="14.5" fill="#c6d0e3">统一支持 RRDBNet (23层精细 / 6层动漫) 与 SRVGGNetCompact (通用 / 夜景降噪)</text>
+    <text x="68" y="93" class="f-mono" font-size="12.5" fill="#7c8ba6">libmlx.dylib · mx::compile 融合 · 羽化分块防 OOM · 预览张量 GPU 常驻 (&lt;10ms 秒刷)</text>
+  </g>
+
+  <line x1="450" y1="802" x2="450" y2="832" stroke="#ff9f0a" stroke-width="2.5" marker-end="url(#arrAmber)"/>
+
+  <!-- Step 04: GMNet (ICLR 2025 · BF16) Neural ITM + 10-bit Hardware Encode -->
+  <g transform="translate(68, 838)" filter="url(#shadow)">
+    <rect width="764" height="162" rx="15" fill="url(#cardGrad)" stroke="rgba(255,159,10,0.52)"/>
+    <rect x="18" y="18" width="38" height="26" rx="8" fill="rgba(255,159,10,0.22)"/>
+    <text x="37" y="36" text-anchor="middle" class="f-mono" font-size="14" font-weight="700" fill="#ff9f0a">04</text>
+    <text x="68" y="37" class="f-sans" font-size="19" font-weight="700" fill="#ffffff">GMNet AI 神经逆色调映射 → Log / HDR + 硬编</text>
+    <rect x="576" y="18" width="168" height="26" rx="13" fill="rgba(255,159,10,0.16)"/>
+    <text x="660" y="35" text-anchor="middle" class="f-mono" font-size="12" font-weight="600" fill="#ffd27d">BF16 AI → 10-bit</text>
+
+    <text x="68" y="69" class="f-sans" font-size="14.5" fill="#e5ebf5">• MLX BF16 推理：开源 GMNet (ICLR 2025) 语义定位光源，重建 +3.0 EV 物理 Gain Map</text>
+    <text x="68" y="95" class="f-sans" font-size="14.5" fill="#e5ebf5">• 视频防闪与锐度：时域 EMA 平滑（硬切重置）+ Metal 边缘感知联合双边上采样</text>
+    <text x="68" y="121" class="f-sans" font-size="14.5" fill="#e5ebf5">• 官方色彩曲线：Apple Log / DWG / HDR10 PQ / HLG + 胶片颗粒 + 10-bit TPDF 抖动</text>
+    <text x="68" y="146" class="f-mono" font-size="12.5" fill="#dfa5ff">直写 AVAssetWriter 10-bit P010/P210 → HEVC Main10 / ProRes / H.264 (.mov/.mp4)</text>
+  </g>
+
+  <!-- Bottom 3 Key Metric Cards -->
+  <g transform="translate(44, 1048)" filter="url(#shadow)">
+    <rect x="0" y="0" width="256" height="106" rx="16" fill="url(#cardGrad)" stroke="rgba(48,209,88,0.35)"/>
+    <text x="20" y="36" class="f-mono" font-size="28" font-weight="700" fill="#30d158">+3.0 EV</text>
+    <text x="20" y="64" class="f-sans" font-size="14.5" font-weight="600" fill="#f2f5fa">真 AI 高光宽容度</text>
+    <text x="20" y="88" class="f-sans" font-size="12" fill="#8b9ab5">内置 GMNet 实拍/电影双权重</text>
+
+    <rect x="278" y="0" width="256" height="106" rx="16" fill="url(#cardGrad)" stroke="rgba(10,132,255,0.35)"/>
+    <text x="298" y="36" class="f-mono" font-size="28" font-weight="700" fill="#38a6ff">~1 / 30</text>
+    <text x="298" y="64" class="f-sans" font-size="14.5" font-weight="600" fill="#f2f5fa">10-bit 紧凑体积</text>
+    <text x="298" y="88" class="f-sans" font-size="12" fill="#8b9ab5">HEVC Main10 / ProRes 任选</text>
+
+    <rect x="556" y="0" width="256" height="106" rx="16" fill="url(#cardGrad)" stroke="rgba(255,159,10,0.35)"/>
+    <text x="576" y="36" class="f-mono" font-size="28" font-weight="700" fill="#ff9f0a">100% 离线</text>
+    <text x="576" y="64" class="f-sans" font-size="14.5" font-weight="600" fill="#f2f5fa">零环境开箱即用</text>
+    <text x="576" y="88" class="f-sans" font-size="12" fill="#8b9ab5">关窗口立即清显存退进程</text>
+  </g>
+</svg>
