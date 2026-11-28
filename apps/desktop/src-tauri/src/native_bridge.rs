@@ -152,16 +152,27 @@ pub fn clear_cache() {
 }
 
 pub fn locate_shader_path() -> Result<PathBuf> {
-    let candidates = [
+    let mut candidates = Vec::new();
+    // 1. Self-contained macOS .app bundle: Cine-Upscale.app/Contents/Resources/cine_kernels.metal
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(macos_dir) = exe.parent() {
+            candidates.push(macos_dir.join("../Resources/cine_kernels.metal"));
+            candidates.push(macos_dir.join("cine_kernels.metal"));
+        }
+    }
+    // 2. Development workspace fallback
+    candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../native/shaders/cine_kernels.metal"),
-        std::env::current_dir()?.join("native/shaders/cine_kernels.metal"),
-    ];
+    );
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("native/shaders/cine_kernels.metal"));
+    }
     for c in candidates {
         if c.exists() {
             return Ok(c.canonicalize()?);
         }
     }
-    bail!("找不到 Metal 着色器文件 native/shaders/cine_kernels.metal")
+    bail!("找不到 Metal 着色器文件 cine_kernels.metal")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

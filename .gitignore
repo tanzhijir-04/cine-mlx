@@ -1,6 +1,7 @@
-# Rust build outputs
+# Rust build outputs & release dist packages
 /target/
 **/target/
+/dist/
 
 # macOS app bundle & OS metadata
 Cine-Upscale.app/
