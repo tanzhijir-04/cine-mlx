@@ -1988,3 +1988,127 @@ extern "C" int32_t cine_native_enhance(
     }
     return 0;
 }
+
+extern "C" int32_t cine_native_probe_media(const char* input_path, CineMediaProbe* out_probe) {
+    if (!input_path || !out_probe) return -1;
+    std::memset(out_probe, 0, sizeof(*out_probe));
+    auto fail = [&](const std::string& msg) -> int32_t {
+        std::snprintf(out_probe->error_msg, sizeof(out_probe->error_msg), "%s", msg.c_str());
+        return -1;
+    };
+
+    @autoreleasepool {
+        NSString* nsPath = [NSString stringWithUTF8String:input_path];
+        if (!nsPath || ![[NSFileManager defaultManager] fileExistsAtPath:nsPath]) {
+            return fail("找不到该视频文件");
+        }
+        NSURL* url = [NSURL fileURLWithPath:nsPath];
+        AVURLAsset* asset = [AVURLAsset URLAssetWithURL:url
+                                                options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+        NSArray<AVAssetTrack*>* videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+        if (videoTracks.count == 0) {
+            return fail("系统 AVFoundation 无法识别此容器或未找到视频轨道（请确认是 MP4 / MOV 等 macOS 原生支持的封装）");
+        }
+        AVAssetTrack* vTrack = videoTracks.firstObject;
+        CGSize natSize = vTrack.naturalSize;
+        CGRect transformed = CGRectApplyAffineTransform(
+            CGRectMake(0, 0, natSize.width, natSize.height),
+            vTrack.preferredTransform
+        );
+        uint32_t w = uint32_t(std::llround(std::fabs(transformed.size.width)));
+        uint32_t h = uint32_t(std::llround(std::fabs(transformed.size.height)));
+        if (w == 0 || h == 0) {
+            w = uint32_t(std::llround(std::fabs(natSize.width)));
+            h = uint32_t(std::llround(std::fabs(natSize.height)));
+        }
+        if (w == 0 || h == 0) {
+            return fail("无法读取有效的视频分辨率");
+        }
+
+        double fps = double(vTrack.nominalFrameRate);
+        if (!(fps > 0.1 && fps < 1000.0)) {
+            double minDt = CMTimeGetSeconds(vTrack.minFrameDuration);
+            if (minDt > 0.001 && minDt < 10.0) {
+                fps = 1.0 / minDt;
+            } else {
+                fps = 24.0;
+            }
+        }
+
+        double duration = CMTimeGetSeconds(asset.duration);
+        if (!(duration > 0.0) || std::isnan(duration) || std::isinf(duration)) {
+            duration = CMTimeGetSeconds(vTrack.timeRange.duration);
+        }
+        if (!(duration > 0.0) || std::isnan(duration) || std::isinf(duration)) {
+            duration = 0.0;
+        }
+
+        NSArray<AVAssetTrack*>* audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
+        int32_t hasAudio = (audioTracks.count > 0) ? 1 : 0;
+
+        std::string codecStr = "unknown";
+        std::string pixFmtStr = "yuv420p";
+        if (vTrack.formatDescriptions.count > 0) {
+            CMFormatDescriptionRef desc = (__bridge CMFormatDescriptionRef)vTrack.formatDescriptions.firstObject;
+            FourCharCode sub = CMFormatDescriptionGetMediaSubType(desc);
+            switch (sub) {
+                case 'avc1':
+                case 'avc3':
+                    codecStr = "h264";
+                    break;
+                case 'hvc1':
+                case 'hev1':
+                    codecStr = "hevc";
+                    break;
+                case 'apch':
+                case 'apcn':
+                case 'apcs':
+                case 'apco':
+                case 'ap4h':
+                case 'ap4x':
+                    codecStr = "prores";
+                    pixFmtStr = "yuv422p10le";
+                    break;
+                case 'av01':
+                    codecStr = "av1";
+                    break;
+                case 'vp09':
+                    codecStr = "vp9";
+                    break;
+                default: {
+                    char fcc[5] = {
+                        char((sub >> 24) & 0xFF),
+                        char((sub >> 16) & 0xFF),
+                        char((sub >> 8) & 0xFF),
+                        char(sub & 0xFF),
+                        '\0'
+                    };
+                    codecStr = fcc;
+                    break;
+                }
+            }
+            CFNumberRef bitsRef = (CFNumberRef)CMFormatDescriptionGetExtension(
+                desc, kCMFormatDescriptionExtension_BitsPerComponent);
+            int bits = 0;
+            if (bitsRef && CFNumberGetValue(bitsRef, kCFNumberIntType, &bits) && bits >= 10) {
+                if (pixFmtStr == "yuv420p") pixFmtStr = "yuv420p10le";
+            } else {
+                CFStringRef xfer = (CFStringRef)CMFormatDescriptionGetExtension(
+                    desc, kCMFormatDescriptionExtension_TransferFunction);
+                if (xfer && (CFEqual(xfer, kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ) ||
+                             CFEqual(xfer, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG))) {
+                    if (pixFmtStr == "yuv420p") pixFmtStr = "yuv420p10le";
+                }
+            }
+        }
+
+        out_probe->width = w;
+        out_probe->height = h;
+        out_probe->fps = fps;
+        out_probe->duration = duration;
+        out_probe->has_audio = hasAudio;
+        std::snprintf(out_probe->codec_name, sizeof(out_probe->codec_name), "%s", codecStr.c_str());
+        std::snprintf(out_probe->pix_fmt, sizeof(out_probe->pix_fmt), "%s", pixFmtStr.c_str());
+    }
+    return 0;
+}

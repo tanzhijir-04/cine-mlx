@@ -2,8 +2,19 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tauri::{AppHandle, Emitter};
+
+#[repr(C)]
+struct CineMediaProbeRaw {
+    width: u32,
+    height: u32,
+    fps: f64,
+    duration: f64,
+    has_audio: i32,
+    codec_name: [c_char; 32],
+    pix_fmt: [c_char; 32],
+    error_msg: [c_char; 512],
+}
 
 #[repr(C)]
 pub struct CineLiveStatsRaw {
@@ -103,6 +114,7 @@ struct CinePreviewResult {
 type CineProgressCb = extern "C" fn(u32, u32, f64, f64, *mut c_void);
 
 unsafe extern "C" {
+    fn cine_native_probe_media(input_path: *const c_char, out_probe: *mut CineMediaProbeRaw) -> i32;
     fn cine_native_get_live_stats(out_stats: *mut CineLiveStatsRaw) -> i32;
     fn cine_native_request_cancel();
     fn cine_native_set_paused(paused: i32);
@@ -213,104 +225,53 @@ pub struct MediaMetadata {
     pub has_audio: bool,
 }
 
-#[derive(Deserialize)]
-struct FfprobeJson {
-    streams: Vec<FfprobeStream>,
-    format: FfprobeFormat,
-}
-
-#[derive(Deserialize)]
-struct FfprobeStream {
-    codec_type: Option<String>,
-    codec_name: Option<String>,
-    width: Option<u32>,
-    height: Option<u32>,
-    pix_fmt: Option<String>,
-    r_frame_rate: Option<String>,
-    avg_frame_rate: Option<String>,
-    duration: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct FfprobeFormat {
-    duration: Option<String>,
-    size: Option<String>,
-}
-
-fn parse_frac(s: &str) -> Option<f64> {
-    let mut parts = s.split('/');
-    let n: f64 = parts.next()?.parse().ok()?;
-    let d: f64 = parts.next().unwrap_or("1").parse().ok()?;
-    if d > 0.0 && n > 0.0 { Some(n / d) } else { None }
-}
-
 pub fn probe_media_file(path: &Path) -> Result<MediaMetadata> {
     if !path.exists() {
         bail!("找不到该视频文件：{}", path.display());
     }
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()
-        .context("无法读取视频信息，请确认文件完整")?;
-    if !out.status.success() {
-        bail!("无法打开该文件。暂不支持此视频编码，请转为 MP4 或 MOV 后重试");
-    }
-    let parsed: FfprobeJson = serde_json::from_slice(&out.stdout)?;
-    let video = parsed
-        .streams
-        .iter()
-        .find(|s| s.codec_type.as_deref() == Some("video"))
-        .context("文件中没有找到视频轨道")?;
-    let has_audio = parsed
-        .streams
-        .iter()
-        .any(|s| s.codec_type.as_deref() == Some("audio"));
-
-    let fps = video
-        .avg_frame_rate
-        .as_deref()
-        .and_then(parse_frac)
-        .or_else(|| video.r_frame_rate.as_deref().and_then(parse_frac))
-        .unwrap_or(24.0);
-
-    let duration = parsed
-        .format
-        .duration
-        .as_deref()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| video.duration.as_deref().and_then(|s| s.parse::<f64>().ok()))
-        .unwrap_or(0.0);
-
-    let file_size_bytes = parsed
-        .format
-        .size
-        .as_deref()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or_else(|| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
-
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path_str = abs.to_string_lossy().into_owned();
+    let c_path = CString::new(path_str.as_str()).context("文件路径包含无效字符")?;
+
+    let mut raw = CineMediaProbeRaw {
+        width: 0,
+        height: 0,
+        fps: 24.0,
+        duration: 0.0,
+        has_audio: 0,
+        codec_name: [0; 32],
+        pix_fmt: [0; 32],
+        error_msg: [0; 512],
+    };
+
+    let rc = unsafe { cine_native_probe_media(c_path.as_ptr(), &mut raw) };
+    if rc != 0 {
+        let msg = cstr_buf(&raw.error_msg);
+        if msg.is_empty() {
+            bail!("无法打开该文件。暂不支持此视频编码，请转为 MP4 或 MOV 后重试");
+        } else {
+            bail!("{msg}");
+        }
+    }
+
+    let file_size_bytes = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+    let codec_name = cstr_buf(&raw.codec_name);
+    let pix_fmt = cstr_buf(&raw.pix_fmt);
+
     Ok(MediaMetadata {
-        path: abs.to_string_lossy().into_owned(),
+        path: path_str,
         file_name: path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "video.mov".to_string()),
-        width: video.width.unwrap_or(1920),
-        height: video.height.unwrap_or(1080),
-        fps: (fps * 100.0).round() / 100.0,
-        duration,
-        codec_name: video.codec_name.clone().unwrap_or_else(|| "unknown".into()),
-        pix_fmt: video.pix_fmt.clone().unwrap_or_else(|| "yuv420p".into()),
+        width: raw.width,
+        height: raw.height,
+        fps: (raw.fps * 100.0).round() / 100.0,
+        duration: raw.duration,
+        codec_name: if codec_name.is_empty() { "unknown".into() } else { codec_name },
+        pix_fmt: if pix_fmt.is_empty() { "yuv420p".into() } else { pix_fmt },
         file_size_bytes,
-        has_audio,
+        has_audio: raw.has_audio != 0,
     })
 }
 

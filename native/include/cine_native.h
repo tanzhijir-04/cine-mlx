@@ -131,7 +131,19 @@ typedef void (*CineProgressCb)(
     void* user_data
 );
 
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    double fps;
+    double duration;
+    int32_t has_audio;
+    char codec_name[32];
+    char pix_fmt[32];
+    char error_msg[512];
+} CineMediaProbe;
+
 int32_t cine_native_get_info(const char* weights_path, CineNativeInfo* out_info);
+int32_t cine_native_probe_media(const char* input_path, CineMediaProbe* out_probe);
 int32_t cine_native_get_live_stats(CineLiveStats* out_stats);
 void cine_native_request_cancel(void);
 void cine_native_set_paused(int32_t paused);

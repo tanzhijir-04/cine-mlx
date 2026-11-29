@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.3.1}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/Cine-Upscale.app"
 DIST="$ROOT/dist"

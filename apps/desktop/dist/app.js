@@ -452,7 +452,8 @@ async function openVideoByPath(filePath) {
       showToast('已导入素材 · 使用原生硬件解码生成预览帧', false);
     };
   } catch (err) {
-    showError('打不开这个视频。它可能已损坏或使用了暂不支持的编码，试试换一个 MP4 或 MOV。', '换一个视频', pickVideoFile);
+    const detail = err ? String(err).replace(/^Error:\s*/i, '') : '';
+    showError(detail || '打不开这个视频。它可能已损坏或使用了暂不支持的编码，试试换一个 MP4 或 MOV。', '换一个视频', pickVideoFile);
   }
 }
 
